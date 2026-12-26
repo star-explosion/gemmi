@@ -1,0 +1,116 @@
+name: Check mmCIF residue lookup
+on:
+  push:
+    branches: ['verify/mmcif-residue-5fa8519']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bed1e189683bbef39bd957574e27cd58fc2d8edb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build both readers and C++ tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "5fa8519b2daf7934dd1c2b274d3316c0edc76554"
+          c++ --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            auto doc = gemmi::read_cif_gz(path);
+            if (mode == "dump") {
+              auto st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) {
+              auto st = mode == "build" ? gemmi::make_structure_from_block(doc.blocks.at(0))
+                                         : gemmi::make_structure(gemmi::read_cif_gz(path));
+              count += st.models.at(0).chains.at(0).residues.size();
+            }
+            auto end = std::chrono::steady_clock::now();
+            std::cout << std::chrono::duration<double,std::milli>(end - start).count() / repeats << '\n';
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git show HEAD^:src/mmcif.cpp > src/mmcif.cpp
+          cmake -S . -B build -G Ninja -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target lookup cpptest --parallel 4
+          cp build/lookup after
+      - name: Test candidate
+        run: |
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Compare output and file reading times
+        run: |
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1ffk.cif -o 1ffk.cif
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          from subprocess import check_output
+          import random
+          def run(exe, path, mode, count=1):
+              return check_output(['./'+exe, str(path), mode, str(count)])
+          def compare(path):
+              a = run('before',path,'dump')
+              b = run('after',path,'dump')
+              assert a==b and b.count(b'\nA ')>0, path
+              return (b.count(b'\nR '),b.count(b'\nA '))
+          def fixture(name,rows):
+              cols = 'id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num'
+              p = Path(name+'.cif')
+              p.write_text('data_test\nloop_\n'+''.join('_atom_site.'+tag+'\n' for tag in cols.split())+''.join(
+                  f'{i} C CA . {res} {chain} {num} {ins} {i} 0 0 {model}\n'
+                  for i,(model,chain,num,ins,res) in enumerate(rows,1)))
+              return p
+          rng=random.Random(526)
+          for k in range(20):
+              rows=[(m,c,rng.choice([0,-5,1,7,20,'.',99,-99]),rng.choice(['?','A','B','a']),rng.choice(['GLY','ALA'])) for m in (1,2) for c in ('A','B') for _ in range(50)]
+              compare(fixture('mixed',rows))
+          print('CONTROL 20 multi-model and multi-chain cases with missing, repeated and negative IDs matched')
+          samples=[('1ffk.cif',2),('tests/5i55.cif',100)]
+          for name,ids in [('ascending',list(range(2500))),('descending',list(reversed(range(2500)))),('shuffled',rng.sample(range(2500),2500))]:
+              samples.append((fixture(name,[(1,'A',i,'?','GLY') for i in ids]),5))
+          for path,reps in samples:
+              print('MATCH',path,compare(path))
+              for mode in ['build','file']:
+                  times={'before':[],'after':[]}
+                  for i in range(10):
+                      for exe in (['before','after'] if i%2==0 else ['after','before']):
+                          val=float(run(exe,path,mode,reps))
+                          if i>=2: times[exe].append(val)
+                  a,b=map(median,times.values())
+                  print(f'RESULT {path} {mode} old_ms={a:.5f} new_ms={b:.5f} speedup={a/b:.3f}')
+          PY
