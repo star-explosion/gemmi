@@ -1,0 +1,202 @@
+name: Check mmCIF chain and residue reuse with Clang
+on:
+  push:
+    branches: ['verify/mmcif-clang-9dc55ed']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9dc55ed80e5dc9e0f480e4749bc8a94514c49dfa
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both readers and C++ tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "9dc55ed80e5dc9e0f480e4749bc8a94514c49dfa"
+          test "$(git rev-parse HEAD^)" = "5fa8519b2daf7934dd1c2b274d3316c0edc76554"
+          clang++ --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            gemmi::cif::Document doc;
+            if (mode != "file") doc = gemmi::read_cif_gz(path);
+            if (mode == "dump") {
+              gemmi::Structure st;
+              try {
+                st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              } catch (const std::invalid_argument& e) {
+                std::cerr << e.what();
+                return 3;
+              }
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) {
+              auto st = mode == "build" ? gemmi::make_structure_from_block(doc.blocks.at(0))
+                                         : gemmi::make_structure(gemmi::read_cif_gz(path));
+              count += st.models.at(0).chains.at(0).residues.size();
+            }
+            auto end = std::chrono::steady_clock::now();
+            std::cout << std::chrono::duration<double,std::milli>(end - start).count() / repeats << '\n';
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^ -- src/mmcif.cpp include/gemmi/seqid.hpp
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          git restore --source=28cd2f4e0a2b1fe6a65d0aa96899d210fc09a2c6 -- src/mmcif.cpp
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup residue
+          git restore --source=HEAD -- src/mmcif.cpp include/gemmi/seqid.hpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target lookup cpptest --parallel 4
+          cp build/lookup after
+      - name: Test candidate
+        run: |
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Compare output and file reading times
+        run: |
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1ffk.cif -o 1ffk.cif
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1xnr.cif -o 1xnr.cif
+          for id in 1crr 1gya 4zxb 1l2y; do
+            curl -fLsS --retry 3 "https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/$id.cif" -o "$id.cif"
+          done
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          from subprocess import check_output
+          import random
+          def run(exe, path, mode, count=1):
+              return check_output(['./'+exe, str(path), mode, str(count)])
+          def compare(path):
+              a = run('before',path,'dump')
+              b = run('after',path,'dump')
+              assert a==b==run('residue',path,'dump') and b.count(b'\nA ')>0, path
+              return (b.count(b'\nR '),b.count(b'\nA '))
+          def fixture(name,rows):
+              cols = 'id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num'
+              p = Path(name+'.cif')
+              p.write_text('data_test\nloop_\n'+''.join('_atom_site.'+tag+'\n' for tag in cols.split())+''.join(
+                  f'{i} C CA . {res} {chain} {num} {ins} {i} 0 0 {model}\n'
+                  for i,(model,chain,num,ins,res) in enumerate(rows,1)))
+              return p
+          rng=random.Random(526)
+          for k in range(20):
+              rows=[(m,c,rng.choice([0,-5,1,7,20,'.',99,-99]),rng.choice(['?','A','B','a']),rng.choice(['GLY','ALA'])) for m in (1,2) for c in ('A','B') for _ in range(50)]
+              compare(fixture('mixed',rows))
+          print('CONTROL 20 multi-model and multi-chain cases with missing, repeated and negative IDs matched')
+          for k in range(12):
+              rows = [(m,c,rng.choice([1,2,3,4]),rng.choice(['?','A','a']),rng.choice(['GLY','SER','ALA'])) for m in [1,2] for c in ['A','B','A'] for _ in range(8)]
+              mixed = fixture('repeated', [r for r in rows for _ in range(5)])
+              compare(mixed)
+              lines=mixed.read_text().splitlines()
+              lines[lines.index('_atom_site.pdbx_PDB_ins_code')] = '_atom_site.auth_seq_id'
+              for i,line in enumerate(lines):
+                  if line[0].isdigit():
+                      parts = line.split()
+                      parts[7] = parts[6] if i%4 else '.'
+                      if i%3==0:
+                          parts[4] = "'"+parts[4]+"'"
+                          parts[7] = "'"+parts[6]+"'"
+                      lines[i] = ' '.join(parts)
+              mixed.write_text('\n'.join(lines)+'\n')
+              compare(mixed)
+          from subprocess import run as execute
+          rejected=fixture('rejected', [(1,'A',"'2'",'?', 'GLY')])
+          for exe in ['before','residue','after']:
+              result=execute(['./'+exe,str(rejected),'dump','1'],capture_output=True)
+              assert result.returncode==3 and b'not an integer' in result.stderr, (exe,result)
+          print('CONTROL quoted label_seq_id rejected in all three readers')
+          print('CONTROL 24 repeated-field inputs, chain and model changes, absent insertion code column, alternate quoting matched')
+          for k in range(16):
+              p=Path('auth.cif')
+              tags='id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id auth_seq_id auth_comp_id auth_asym_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num'.split()
+              lines=['data_check','loop_']+['_atom_site.'+x for x in tags]
+              i=0
+              for model in [1,2]:
+                  for chain in ['AA', 'BB', 'AA']:
+                      for ix in range(16):
+                          seq=ix//2 + 1
+                          name=rng.choice(['GLY','ALA'])
+                          for atom in ['CA','N','O','C']:
+                              i+=1
+                              auth=rng.choice(['.', '?', chain, "'"+chain+"'", 'X'])
+                              num=rng.choice(['.', '?', str(seq), str(-seq)])
+                              comp=rng.choice(['.', '?', name, "'"+name+"'", 'SER'])
+                              ins=rng.choice(['.', '?', 'A', 'a'])
+                              lines.append(f'{i} C {atom} . {name} {chain} {seq} {num} {comp} {auth} {ins} {i} 0 0 {model}')
+              p.write_text('\n'.join(lines)+'\n')
+              compare(p)
+          print('CONTROL 16 alternating auth and label fields with absent, quoted and repeated identifiers matched')
+          for k in (1,2,3):
+              p=Path('single-site.cif')
+              cols='id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id Cartn_x Cartn_y Cartn_z'.split()
+              data=['1','C','CA','.','GLY','A','1','1','0','0']
+              if k>1:
+                  cols+=['auth_seq_id','auth_comp_id','auth_asym_id']
+                  data+=['.' if k==2 else '42','?','B']
+              if k==3:
+                  cols+=['pdbx_PDB_ins_code','pdbx_PDB_model_num']
+                  data+=['a','2']
+              p.write_text('data_check\n'+''.join(f'_atom_site.{x} {y}\n' for x,y in zip(cols,data)))
+              assert compare(p)==(1,1)
+          print('CONTROL three non-loop atom-site blocks matched')
+          samples=[('1ffk.cif',3),('1xnr.cif',4),('tests/5i55.cif',50),('1crr.cif',2),('1gya.cif',2),('4zxb.cif',2),('1l2y.cif',4)]
+          for name,ids in [('ascending',list(range(2500))),('descending',list(reversed(range(2500)))),('shuffled',rng.sample(range(2500),2500))]:
+              samples.append((fixture(name,[(1,'A',i,'?','GLY') for i in ids]),5))
+          from itertools import permutations
+          for n in (1000,4000,8000):
+              ids = rng.sample(range(n),n)
+              samples.append((fixture('random'+str(n), [(1,'A',i,'?','GLY') for i in ids]),2))
+          # Three nonconsecutive visits to every residue, as in atom-name-sorted data.
+          samples.append((fixture('revisit',[(1,'A',i,'?','GLY') for _ in range(3) for i in range(4000)]),2))
+          for path,reps in samples:
+              print('MATCH',path,compare(path))
+              for mode in ['build','file']:
+                  times={'before':[], 'residue':[], 'after':[]}
+                  orders=list(permutations(times))
+                  for i in range(13):
+                      for exe in orders[(i-1)%6]:
+                          val=float(run(exe,path,mode,reps))
+                          if i: times[exe].append(val)
+                  a,b,c=map(median,times.values())
+                  print(f'RESULT {path} {mode} upstream={a:.4f} residue={b:.4f} combined={c:.4f} ratio={a/c:.3f} faster={sum(x>y for x,y in zip(times["before"],times["after"]))}/12')
+              peaks = {}
+              for exe in ['before','residue','after']:
+                  values = []
+                  for _ in range(3):
+                      check_output(['/usr/bin/time','-o','peak.txt','-f','%M','./'+exe,str(path),'file','1'])
+                      values.append(int(Path('peak.txt').read_text()))
+                  peaks[exe]=round(median(values)/1024,2)
+              print('RSS',path,peaks)
+          PY
