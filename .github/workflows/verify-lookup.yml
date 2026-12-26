@@ -76,6 +76,7 @@ jobs:
       - name: Compare output and file reading times
         run: |
           curl -fLsS --retry 3 https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1ffk.cif -o 1ffk.cif
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1xnr.cif -o 1xnr.cif
           python3 -u - <<'PY'
           from pathlib import Path
           from statistics import median
@@ -100,17 +101,36 @@ jobs:
               rows=[(m,c,rng.choice([0,-5,1,7,20,'.',99,-99]),rng.choice(['?','A','B','a']),rng.choice(['GLY','ALA'])) for m in (1,2) for c in ('A','B') for _ in range(50)]
               compare(fixture('mixed',rows))
           print('CONTROL 20 multi-model and multi-chain cases with missing, repeated and negative IDs matched')
-          samples=[('1ffk.cif',2),('tests/5i55.cif',100)]
+          samples=[('1ffk.cif',3),('1xnr.cif',4),('tests/5i55.cif',100)]
           for name,ids in [('ascending',list(range(2500))),('descending',list(reversed(range(2500)))),('shuffled',rng.sample(range(2500),2500))]:
               samples.append((fixture(name,[(1,'A',i,'?','GLY') for i in ids]),5))
           for path,reps in samples:
               print('MATCH',path,compare(path))
               for mode in ['build','file']:
                   times={'before':[],'after':[]}
-                  for i in range(10):
+                  for i in range(14):
                       for exe in (['before','after'] if i%2==0 else ['after','before']):
                           val=float(run(exe,path,mode,reps))
                           if i>=2: times[exe].append(val)
                   a,b=map(median,times.values())
                   print(f'RESULT {path} {mode} old_ms={a:.5f} new_ms={b:.5f} speedup={a/b:.3f}')
           PY
+      - name: Count searches in separate instrumented builds after timing
+        run: |
+          for version in HEAD^ HEAD; do
+            git show "$version:src/mmcif.cpp" > src/mmcif.cpp
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path('src/mmcif.cpp')
+          text=p.read_text()
+          target='resi = chain->find_or_add_residue(rid);'
+          assert text.count(target)==1
+          p.write_text('#include <cstdio>\n'+text.replace(target,'std::puts("LOOKUP"); '+target))
+          PY
+            cmake --build build --target lookup --parallel 4
+            for f in 1ffk.cif 1xnr.cif tests/5i55.cif ascending.cif descending.cif shuffled.cif; do
+              ./build/lookup "$f" dump 1 | awk -v version="$version" -v file="$f" '/^LOOKUP$/{n++} END {print "SEARCHES", version, file, n+0}'
+            done
+          done
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src tests include
