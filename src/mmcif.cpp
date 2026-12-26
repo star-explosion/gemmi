@@ -1048,6 +1048,8 @@ void read_atom_sites(cif::Block& block, Structure& st) {
         Model *model = nullptr;
         Chain *chain = nullptr;
         Residue *resi = nullptr;
+        size_t prev_gap = 0;
+        const std::string* prev_ins = nullptr;
         std::string model_num;
         if (!atom_table.has_column(kModelNum)) {
             st.models.emplace_back(1);
@@ -1060,32 +1062,40 @@ void read_atom_sites(cif::Block& block, Structure& st) {
                 model = &st.find_or_add_model(cif::as_int(model_num, 0));
                 chain = nullptr;
             }
-            if (!chain || cif::as_string(asym_id.get(gap)) != chain->name) {
-                model->chains.emplace_back(cif::as_string(asym_id.get(gap)));
-                chain = &model->chains.back();
-                resi = nullptr;
-            }
-            ResidueId rid = make_resid(cif::as_string(comp_id.get(gap)),
-                                       cif::as_string(seq_id.get(gap)),
-                                       row.has(kInsCode) ? &row[kInsCode] : nullptr);
-            if (!resi || !resi->matches(rid)) {
-                resi = chain->find_or_add_residue(rid);
-                if (resi->atoms.empty()) {
-                    if (row.has2(kLabelSeqId))
-                        resi->label_seq = cif::as_int(row[kLabelSeqId]);
-                    resi->subchain = row.str(kLabelAsymId);
-                    if (row.has2(kLabelEntityId))
-                        resi->entity_id = row.str(kLabelEntityId);
-                    // don't check if group_PDB is consistent, it's not that important
-                    if (row.has2(kGroupPdb))
-                        for (int i = 0; i < 2; ++i) { // first character could be " or '
-                            const char c = alpha_up(row[kGroupPdb][i]);
-                            if (c == 'A' || c == 'H' || c == '\0')
-                                resi->het_flag = c;
-                        }
+            // Adjacent atoms often have identical chain and residue fields.
+            const std::string* ins = row.ptr_at(kInsCode);
+            if (!chain || seq_id.get(gap) != seq_id.get(prev_gap) ||
+                comp_id.get(gap) != comp_id.get(prev_gap) ||
+                asym_id.get(gap) != asym_id.get(prev_gap) || (ins && *ins != *prev_ins)) {
+                prev_gap = gap;
+                prev_ins = ins;
+                if (!chain || cif::as_string(asym_id.get(gap)) != chain->name) {
+                    model->chains.emplace_back(cif::as_string(asym_id.get(gap)));
+                    chain = &model->chains.back();
+                    resi = nullptr;
                 }
-            } else if (resi->seqid != rid.seqid) {
-                fail("Inconsistent sequence ID: " + resi->str() + " / " + rid.str());
+                ResidueId rid = make_resid(cif::as_string(comp_id.get(gap)),
+                                           cif::as_string(seq_id.get(gap)),
+                                           ins);
+                if (!resi || !resi->matches(rid)) {
+                    resi = chain->find_or_add_residue(rid);
+                    if (resi->atoms.empty()) {
+                        if (row.has2(kLabelSeqId))
+                            resi->label_seq = cif::as_int(row[kLabelSeqId]);
+                        resi->subchain = row.str(kLabelAsymId);
+                        if (row.has2(kLabelEntityId))
+                            resi->entity_id = row.str(kLabelEntityId);
+                        // don't check if group_PDB is consistent, it's not that important
+                        if (row.has2(kGroupPdb))
+                            for (int i = 0; i < 2; ++i) { // first character could be " or '
+                                const char c = alpha_up(row[kGroupPdb][i]);
+                                if (c == 'A' || c == 'H' || c == '\0')
+                                    resi->het_flag = c;
+                            }
+                    }
+                } else if (resi->seqid != rid.seqid) {
+                    fail("Inconsistent sequence ID: " + resi->str() + " / " + rid.str());
+                }
             }
             Atom atom;
             atom.name = cif::as_string(atom_id.get(gap));
