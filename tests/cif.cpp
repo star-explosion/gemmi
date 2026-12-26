@@ -6,6 +6,7 @@
 #include <gemmi/refln.hpp>     // for ReflnBlock
 #include <gemmi/intensit.hpp>  // for Intensities
 #include <gemmi/ddl.hpp>
+#include <gemmi/mmcif.hpp>
 
 namespace cif = gemmi::cif;
 
@@ -233,6 +234,52 @@ TEST_CASE("DDL2 invalid values in text fields are reported in full") {
   CHECK(messages[2].find("_a.e: bad is not one of the allowed values:\n") != std::string::npos);
   CHECK(messages[3].find("_a.e: ;x\ny\n; is not one of the allowed values (see above)")
         != std::string::npos);
+}
+
+TEST_CASE("mmCIF residues revisited after out-of-order atom sites") {
+  auto doc = cif::read_string(R"(data_test
+loop_
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+1 C CA . ALA A 10 ? 0 0 0
+2 C CA . GLY A 30 ? 1 0 0
+3 C CA . SER A 20 ? 2 0 0
+4 N N  . GLY A 30 ? 3 0 0
+5 C CA . ALA A 10 A 4 0 0
+6 N N  . ALA A 10 ? 5 0 0
+7 N N  . ALA A 10 a 6 0 0
+8 C CA . GLY B 30 ? 7 0 0
+9 C CA . ALA B -2 ? 8 0 0
+10 C CA . SER B . ? 9 0 0
+11 N N  . ALA B -2 ? 10 0 0
+12 N N  . SER B . ? 11 0 0
+)");
+  auto st = gemmi::make_structure_from_block(doc.sole_block());
+  const auto& residues = st.models.at(0).chains.at(0).residues;
+  REQUIRE_EQ(residues.size(), 4);
+  REQUIRE_EQ(residues[0].atoms.size(), 2);
+  CHECK_EQ(residues[0].atoms[1].serial, 6);
+  REQUIRE_EQ(residues[1].atoms.size(), 2);
+  CHECK_EQ(residues[1].atoms[1].serial, 4);
+  CHECK_EQ(residues[2].name, "SER");
+  CHECK_EQ(residues[3].seqid.icode, 'A');
+  REQUIRE_EQ(residues[3].atoms.size(), 2);
+  CHECK_EQ(residues[3].atoms[1].serial, 7);
+  const auto& other = st.models.at(0).chains.at(1).residues;
+  REQUIRE_EQ(other.size(), 3);
+  REQUIRE_EQ(other[0].atoms.size(), 1);
+  CHECK_EQ(other[0].atoms[0].serial, 8);
+  CHECK_EQ(other[1].atoms.size(), 2);
+  CHECK_EQ(other[2].atoms.size(), 2);
 }
 
 TEST_CASE("Intensities::import_f_squared_from_mmcif") {

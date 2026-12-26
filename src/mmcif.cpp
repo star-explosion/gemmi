@@ -1048,6 +1048,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
         Model *model = nullptr;
         Chain *chain = nullptr;
         Residue *resi = nullptr;
+        std::unordered_map<ResidueId, size_t> resmap;
         std::string model_num;
         if (!atom_table.has_column(kModelNum)) {
             st.models.emplace_back(1);
@@ -1063,13 +1064,18 @@ void read_atom_sites(cif::Block& block, Structure& st) {
             if (!chain || cif::as_string(asym_id.get(gap)) != chain->name) {
                 model->chains.emplace_back(cif::as_string(asym_id.get(gap)));
                 chain = &model->chains.back();
+                resmap.clear();
                 resi = nullptr;
             }
             ResidueId rid = make_resid(cif::as_string(comp_id.get(gap)),
                                        cif::as_string(seq_id.get(gap)),
                                        row.has(kInsCode) ? &row[kInsCode] : nullptr);
             if (!resi || !resi->matches(rid)) {
-                resi = chain->find_or_add_residue(rid);
+                // As in the PDB reader, use indices so reallocation cannot invalidate entries.
+                auto entry = resmap.emplace(rid, chain->residues.size());
+                if (entry.second)
+                    chain->residues.emplace_back(rid);
+                resi = &chain->residues[entry.first->second];
                 if (resi->atoms.empty()) {
                     if (row.has2(kLabelSeqId))
                         resi->label_seq = cif::as_int(row[kLabelSeqId]);

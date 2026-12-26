@@ -255,7 +255,7 @@ struct AtomAddress {
 namespace std {
 template <> struct hash<gemmi::ResidueId> {
   size_t operator()(const gemmi::ResidueId& r) const {
-    size_t seqid_hash = (*r.seqid.num << 7) + (r.seqid.icode | 0x20);
+    size_t seqid_hash = (static_cast<size_t>(*r.seqid.num) << 7) + (r.seqid.icode | 0x20);
     return seqid_hash ^ hash<string>()(r.segment) ^ hash<string>()(r.name);
   }
 };
