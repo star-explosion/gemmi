@@ -6,6 +6,7 @@
 #include <gemmi/refln.hpp>     // for ReflnBlock
 #include <gemmi/intensit.hpp>  // for Intensities
 #include <gemmi/ddl.hpp>
+#include <gemmi/mmcif.hpp>
 
 namespace cif = gemmi::cif;
 
@@ -233,6 +234,39 @@ TEST_CASE("DDL2 invalid values in text fields are reported in full") {
   CHECK(messages[2].find("_a.e: bad is not one of the allowed values:\n") != std::string::npos);
   CHECK(messages[3].find("_a.e: ;x\ny\n; is not one of the allowed values (see above)")
         != std::string::npos);
+}
+
+TEST_CASE("mmCIF residue fields changing between consecutive atoms") {
+  auto doc = cif::read_string(R"(data_test
+loop_
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+1 C CA . ALA A 1 10 ? 0 0 0
+2 N N  . ALA A 1 10 ? 1 0 0
+3 C CA . ALA A 2 10 A 2 0 0
+4 C CA . SER A 2 10 A 3 0 0
+5 C CA . SER A 3  . A 4 0 0
+6 N N  . ALA A 2 10 a 5 0 0
+)");
+  auto st = gemmi::make_structure_from_block(doc.sole_block());
+  const auto& residues = st.models.at(0).chains.at(0).residues;
+  REQUIRE_EQ(residues.size(), 4);
+  CHECK_EQ(residues[0].atoms.size(), 2);
+  CHECK_EQ(residues[1].seqid.icode, 'A');
+  REQUIRE_EQ(residues[1].atoms.size(), 2);
+  CHECK_EQ(residues[1].atoms[1].serial, 6);
+  CHECK_EQ(residues[2].name, "SER");
+  CHECK_EQ(*residues[3].seqid.num, 3);
 }
 
 TEST_CASE("Intensities::import_f_squared_from_mmcif") {

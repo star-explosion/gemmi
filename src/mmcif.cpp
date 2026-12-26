@@ -1048,6 +1048,9 @@ void read_atom_sites(cif::Block& block, Structure& st) {
         Model *model = nullptr;
         Chain *chain = nullptr;
         Residue *resi = nullptr;
+        ResidueId rid;
+        size_t prev_gap = 0;
+        const std::string* prev_ins = nullptr;
         std::string model_num;
         if (!atom_table.has_column(kModelNum)) {
             st.models.emplace_back(1);
@@ -1065,9 +1068,15 @@ void read_atom_sites(cif::Block& block, Structure& st) {
                 chain = &model->chains.back();
                 resi = nullptr;
             }
-            ResidueId rid = make_resid(cif::as_string(comp_id.get(gap)),
-                                       cif::as_string(seq_id.get(gap)),
-                                       row.has(kInsCode) ? &row[kInsCode] : nullptr);
+            // Consecutive atoms often have identical residue fields.
+            const std::string* ins = row.ptr_at(kInsCode);
+            if (!resi || seq_id.get(gap) != seq_id.get(prev_gap) ||
+                comp_id.get(gap) != comp_id.get(prev_gap) || (ins && *ins != *prev_ins)) {
+                rid = make_resid(cif::as_string(comp_id.get(gap)),
+                                 cif::as_string(seq_id.get(gap)), ins);
+                prev_gap = gap;
+                prev_ins = ins;
+            }
             if (!resi || !resi->matches(rid)) {
                 resi = chain->find_or_add_residue(rid);
                 if (resi->atoms.empty()) {
