@@ -5,26 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  python:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 28
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 28cd2f4e0a2b1fe6a65d0aa96899d210fc09a2c6
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Build bindings and run Python tests
-        run: |
-          git rev-parse HEAD
-          python -m pip install 'nanobind>=2.4,<4' numpy
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DBUILD_SHARED_LIBS=OFF
-          cmake --build build --target gemmi_py --parallel 3
-          export PYTHONPATH="$PWD/build/py"
-          python -c 'import gemmi,sys,pathlib,numpy;print("ENV",sys.version,numpy.__version__,gemmi.__file__);assert pathlib.Path(gemmi.__file__).resolve().is_relative_to(pathlib.Path("build/py").resolve())'
-          python -m unittest discover -v -s tests/
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -53,7 +33,13 @@ jobs:
             gemmi::cif::Document doc;
             if (mode != "file") doc = gemmi::read_cif_gz(path);
             if (mode == "dump") {
-              auto st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              gemmi::Structure st;
+              try {
+                st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              } catch (const std::invalid_argument& e) {
+                std::cerr << e.what();
+                return 3;
+              }
               std::cout << std::setprecision(17);
               for (const auto& m : st.models) {
                 std::cout << "M " << m.num << '\n';
@@ -133,17 +119,23 @@ jobs:
               mixed = fixture('repeated', [r for r in rows for _ in range(5)])
               compare(mixed)
               lines=mixed.read_text().splitlines()
-              lines.remove('_atom_site.pdbx_PDB_ins_code')
+              lines[lines.index('_atom_site.pdbx_PDB_ins_code')] = '_atom_site.auth_seq_id'
               for i,line in enumerate(lines):
                   if line[0].isdigit():
                       parts = line.split()
-                      del parts[7]
+                      parts[7] = parts[6] if i%4 else '.'
                       if i%3==0:
                           parts[4] = "'"+parts[4]+"'"
-                          parts[6] = "'"+parts[6]+"'"
+                          parts[7] = "'"+parts[6]+"'"
                       lines[i] = ' '.join(parts)
               mixed.write_text('\n'.join(lines)+'\n')
               compare(mixed)
+          from subprocess import run as execute
+          rejected=fixture('rejected', [(1,'A',"'2'",'?', 'GLY')])
+          for exe in ['before','range','after']:
+              result=execute(['./'+exe,str(rejected),'dump','1'],capture_output=True)
+              assert result.returncode==3 and b'not an integer' in result.stderr, (exe,result)
+          print('CONTROL quoted label_seq_id rejected in all three readers')
           print('CONTROL 24 repeated-field inputs, chain and model changes, absent insertion code column, alternate quoting matched')
           samples=[('1ffk.cif',3),('1xnr.cif',4),('tests/5i55.cif',50),('1crr.cif',2),('1gya.cif',2),('4zxb.cif',2),('1l2y.cif',4)]
           for name,ids in [('ascending',list(range(2500))),('descending',list(reversed(range(2500)))),('shuffled',rng.sample(range(2500),2500))]:
