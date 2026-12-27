@@ -1,0 +1,190 @@
+name: Count bypassed residue searches separately from compressed read timings
+on:
+  push:
+    branches: ['verify/mmcif-comparison-counts-89bdc61']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['g++']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both readers with the same toolchain
+        run: |
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = "89bdc619a15d83d62f9bfcc4c5626da032132e42"
+          test "$(git rev-parse HEAD^^)" = "5fa8519b2daf7934dd1c2b274d3316c0edc76554"
+          ${{ matrix.cxx }} --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/mmread_gz.hpp>
+          #include <sys/resource.h>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            if (mode == "dump") {
+              gemmi::Structure st;
+              try {
+                st = gemmi::read_structure_gz(path);
+              } catch (const std::exception& e) {
+                std::cerr << e.what();
+                return 3;
+              }
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag)
+                              << (r.seqid.icode == ' ' ? " none" : " ins") << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << ' '
+                                << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) {
+              auto st = gemmi::read_structure_gz(path);
+              count += st.models.at(0).chains.at(0).residues.size();
+            }
+            auto end = std::chrono::steady_clock::now();
+            struct rusage usage{};
+            if (getrusage(RUSAGE_SELF, &usage)) return 2;
+            std::cout << std::setprecision(12)
+                      << std::chrono::duration<double,std::milli>(end - start).count() / repeats
+                      << " " << usage.ru_maxrss << '\n';
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^^ -- src/mmcif.cpp include/gemmi/seqid.hpp
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          test "$(git rev-parse HEAD^)" = a9f551f176af1b87e970f6dbf0c657ed2aaaae7e
+          git restore --source=HEAD^ -- src/mmcif.cpp
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup fields
+          git restore --source=HEAD -- src/mmcif.cpp include/gemmi/seqid.hpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup after
+      - name: Build a separate diagnostic that checks every bypass against the original search
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/mmcif.cpp")
+          s=p.read_text()
+          pivot='void read_atom_sites(cif::Block& block, Structure& st) {'
+          assert s.count(pivot)==1
+          s='#include <iostream>\n'+s.replace(pivot,pivot+"""
+              unsigned long long inputs=0, parses=0, lookups=0, bypassed=0;
+              unsigned long long comparisons=0, saved=0;
+              size_t longest=0;
+          """)
+          def add(needle,code):
+              global s
+              assert s.count(needle)==1,needle
+              s=s.replace(needle,needle+'\n'+code)
+          add('const std::string& asym = asym_id.get(gap);','            ++inputs;')
+          add('prev_gap = gap;', '                ++parses;')
+          # Compute what the upstream linear scan would do for the same residue request.
+          add('const int num = *rid.seqid.num;',"""
+                              ++lookups;
+                              const auto& residues = chain->residues;
+                              size_t examined = 0;
+                              bool matched = false;
+                              for (const Residue& old : residues) {
+                                  ++examined;
+                                  if (old.matches(rid)) { matched=true; break; }
+                              }
+                              comparisons += examined;
+          """)
+          add('if (!resi || num < min_seq_num || num > max_seq_num) {',"""
+                                  if (matched) fail("bypassed an existing residue");
+                                  ++bypassed;
+                                  saved += examined;
+          """)
+          # Report when the last atom is visited.
+
+          pos=s.index('            Atom atom;',s.index(pivot))
+          s=s[:pos]+"""
+                      longest = std::max(longest, chain->residues.size());
+                      if (inputs == atom_table.length())
+                          std::cerr << "COUNTS " << inputs << ' ' << parses << ' ' << lookups << ' ' << bypassed << ' ' << comparisons << ' ' << saved << ' ' << longest << '\\n';
+          """+s[pos:]
+          p.write_text(s)
+          PY
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup diagnostic
+          git restore --source=HEAD -- src/mmcif.cpp
+          git diff --exit-code HEAD -- src tests include
+      - name: Compare hierarchy and fields, then time the public reader
+        run: |
+          set -eu
+          for name in 4UJD 4V60; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name.cif.gz" -o "$name.cif.gz"
+          done
+          curl --retry 3 -fsSL 'https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1ffk.cif.gz' -o 1ffk.cif.gz
+          test "$(wc -c < 1ffk.cif.gz)" -eq 1899908
+          test "$(wc -c < 4UJD.cif.gz)" -eq 5277895
+          test "$(wc -c < 4V60.cif.gz)" -eq 5586679
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import filecmp,statistics,subprocess,itertools,random
+          names=['before','fields','after']
+          rng=random.Random(211)
+          for ident in ['1ffk','4UJD','4V60']:
+              path=ident+'.cif.gz'
+              for reader in names+['diagnostic']:
+                  dump=Path(reader+'.txt')
+                  with dump.open('wb') as out:
+                      proc=subprocess.run(['./'+reader,path,'dump','1'],stdout=out,stderr=subprocess.PIPE,text=True,check=True)
+                  if reader=='before':
+                      with dump.open('rb') as fp:
+                          atoms=sum(row.startswith(b'A ') for row in fp)
+                  else:
+                      assert filecmp.cmp('before.txt',dump,shallow=False)
+                  if reader=='diagnostic':
+                      line,=[v for v in proc.stderr.splitlines() if v.startswith('COUNTS ')]
+                      count,parses,lookups,bypassed,comparisons,saved,longest=map(int,line.split()[1:])
+                      assert count==atoms and 0<parses<=count and 0<bypassed<=lookups<=parses and 0<saved<=comparisons
+                      print('CONTROL',ident,'all four exports agree',count,parses,lookups,bypassed,comparisons,saved,longest)
+                      print(f'RESULT {ident} skipped {bypassed}/{lookups} searches, {saved}/{comparisons} linear comparisons ({100*saved/comparisons:.3f}%)')
+              # No diagnostics in the timed release builds.
+              orders=list(itertools.permutations(names))*2
+              rng.shuffle(orders)
+              times={v:[]for v in names}
+              for r,order in enumerate([names]+orders):
+                  for exe in order:
+                      ms,_=map(float,subprocess.check_output(['./'+exe,path,'file','1'],text=True).split())
+                      if r:
+                          times[exe].append(ms)
+              a,b,c=[statistics.median(times[key])for key in names]
+              print('SAMPLES',ident,times)
+              print(f'RESULT {ident} median ms {a:.3f} {b:.3f} {c:.3f} final saved vs upstream {100*(1-c/a):.3f}% vs fields {100*(1-c/b):.3f}%')
+          PY
