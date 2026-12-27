@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>             // for NAN
 #include <unordered_map>
+#include <vector>
 #include <unordered_set>
 #include <gemmi/mmcif_impl.hpp> // for set_cell_from_mmcif
 #include <gemmi/atox.hpp>    // for string_to_int
@@ -1049,6 +1050,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
         Model *model = nullptr;
         Chain *chain = nullptr;
         Residue *resi = nullptr;
+        std::vector<int> residue_numbers;
         int min_seq_num = 0, max_seq_num = 0;
         size_t prev_gap = 0;
         const std::string* prev_ins = nullptr;
@@ -1068,6 +1070,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
             if (!chain || (asym != asym_id.get(prev_gap) && cif::as_string(asym) != chain->name)) {
                 model->chains.emplace_back(cif::as_string(asym));
                 chain = &model->chains.back();
+                residue_numbers.clear();
                 resi = nullptr;
             }
             // Adjacent atoms often have identical residue fields.
@@ -1080,9 +1083,10 @@ void read_atom_sites(cif::Block& block, Structure& st) {
                                            cif::as_string(seq_id.get(gap)),
                                            ins);
                 if (!resi || !resi->matches(rid)) {
-                    // A number outside this chain's range cannot match an earlier residue.
+                    // Scan compact numbers before checking full residue identifiers.
                     const int num = *rid.seqid.num;
-                    if (!resi || num < min_seq_num || num > max_seq_num) {
+                    if (!resi || num < min_seq_num || num > max_seq_num ||
+                        std::find(residue_numbers.begin(), residue_numbers.end(), num) == residue_numbers.end()) {
                         min_seq_num = resi ? std::min(min_seq_num, num) : num;
                         max_seq_num = resi ? std::max(max_seq_num, num) : num;
                         chain->residues.emplace_back(rid);
@@ -1091,6 +1095,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
                         resi = chain->find_or_add_residue(rid);
                     }
                     if (resi->atoms.empty()) {
+                        residue_numbers.push_back(num);
                         if (row.has2(kLabelSeqId))
                             resi->label_seq = cif::as_int(row[kLabelSeqId]);
                         resi->subchain = row.str(kLabelAsymId);
