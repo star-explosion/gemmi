@@ -1,0 +1,101 @@
+name: Test mmCIF residue lookup on three possible upstream changes
+on:
+  push:
+    branches: ['verify/mmcif-integration-89bdc61']
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 487
+            other: 510aa80b7bb927441e5eeeb40e7faff01913e1d7
+          - pr: 519
+            other: ece9142d72e545fae3de3e0427220248ef33f9ea
+          - pr: 520
+            other: 330673c6c4900f1ffe46f43dd5c5cb6f3f09050d
+    env:
+      PR: ${{ matrix.pr }}
+      OTHER: ${{ matrix.other }}
+      BASE: 5fa8519b2daf7934dd1c2b274d3316c0edc76554
+      TIP: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Simulate the upstream change followed by the two performance commits
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git "refs/pull/$PR/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$OTHER"
+          up=$(git merge-tree --write-tree "$BASE" "$OTHER")
+          simulated=$(git commit-tree "$up" -p "$BASE" -p "$OTHER" -m "Upstream test $PR")
+          git diff --name-only "$BASE" "$simulated"
+          test -z "$(git diff --name-only "$BASE" "$simulated" | grep -Ev '^(docs/mol.rst|include/gemmi/[a-z_]+[.]hpp|src/[a-z_]+[.]cpp|python/[a-z_]+[.]cpp|tests/(cif.cpp|test_mol.py))$' || true)"
+          merged=$(git merge-tree --write-tree "$simulated" "$TIP")
+          git switch --detach "$(git commit-tree "$merged" -p "$simulated" -p "$TIP" -m 'Combined test')"
+          if test "$PR" = 519; then
+            python - <<'PY'
+          from pathlib import Path
+          p=Path('tests/cif.cpp')
+          text=p.read_text()
+          inc='#include <gemmi/mmcif.hpp>\n'
+          assert text.count(inc)==2
+          a,b=text.rsplit(inc,1)
+          p.write_text(a+b)
+          PY
+            git add tests/cif.cpp
+            git switch --detach "$(git commit-tree "$(git write-tree)" -p HEAD -m 'Keep the upstream include only')"
+          fi
+          test "$(grep -Fc '#include <gemmi/mmcif.hpp>' tests/cif.cpp)" = 1
+          test "$(git diff --name-only "$simulated" HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          git diff --check "$simulated" HEAD
+          git diff --stat "$simulated" HEAD
+          git diff --exit-code HEAD
+          git ls-tree HEAD tests/cif.cpp src/mmcif.cpp
+          echo "MERGE PR $PR at $OTHER on $BASE plus $TIP; tree $(git rev-parse HEAD^{tree})"
+      - name: Build C++ tests and the Python bindings for conversion and output changes
+        run: |
+          set -eu
+          if test "$PR" = 520; then
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=OFF -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF
+            cmake --build build --target cpptest --parallel 3
+          else
+            python -m pip install 'nanobind>=2.4,<4' numpy
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF
+            cmake --build build --target cpptest gemmi_py --parallel 3
+          fi
+          git diff --exit-code HEAD -- src include tests python
+      - name: Run the C++ tests and verify expected cases were compiled
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+          exe=$(find build -type f -name cpptest -executable | head -1)
+          "$exe" --list-test-cases > cases.txt
+          grep -F 'mmCIF residue fields changing between consecutive atoms' cases.txt
+          if test "$PR" = 519; then grep -F 'atom-site round-trip precision' cases.txt; fi
+          if test "$PR" = 520; then grep -F 'syntax check at loop boundaries' cases.txt; fi
+      - name: Test the combined Python module and verify the new tests ran
+        if: ${{ !cancelled() && matrix.pr != 520 }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/build/py"
+          python -c 'import gemmi,sys,pathlib,numpy;print("ENV",sys.version,numpy.__version__,gemmi.__file__);assert pathlib.Path(gemmi.__file__).resolve().is_relative_to(pathlib.Path("build/py").resolve())'
+          python -m unittest discover -v -s tests/ 2>&1 | tee results.txt
+          if test "$PR" = 519; then
+            grep -E '^test_round_trip_precision .* ok$' results.txt
+          else
+            test "$(grep -Ec '^test_(seqadv_|no_seqadv|struct_ref_seq_dif_to_pdb).* ok$' results.txt)" -ge 8
+          fi
