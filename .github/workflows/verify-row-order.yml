@@ -1,0 +1,109 @@
+name: Check explicit mmCIF atom grouping with extra compiler warnings
+on:
+  push:
+    branches: ['verify/mmcif-row-order-89bdc61']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['g++','clang++']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify submissions and build tests
+        run: |
+          set -eu
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          test "$(git rev-parse HEAD^^)" = 5fa8519b2daf7934dd1c2b274d3316c0edc76554
+          git diff --check HEAD^^ HEAD
+          cat > inspect_rows.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <iterator>
+          #include <iostream>
+          #include <string>
+          int main() {
+            auto doc = gemmi::cif::read_string(std::string(std::istreambuf_iterator<char>(std::cin), {}));
+            auto s = gemmi::make_structure_from_block(doc.sole_block());
+            for (auto& m : s.models) {
+              std::cout << "M " << m.num << '\n';
+              for (auto& c : m.chains) {
+                std::cout << "C " << c.name << '\n';
+                for (auto& r : c.residues) {
+                  std::cout << "R " << r.name << " " << r.seqid.str() << " " << r.subchain;
+                  for (auto& a : r.atoms)
+                    std::cout << " " << a.serial;
+                  std::cout << '\n';
+                }
+              }
+            }
+          }
+          CPP
+          cat >> CMakeLists.txt <<'CMAKE'
+
+          add_executable(inspect_rows inspect_rows.cpp)
+          target_link_libraries(inspect_rows PRIVATE gemmi_cpp)
+          CMAKE
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Debug -DEXTRA_WARNINGS=ON -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_FLAGS_DEBUG="-g0 -O0 -D_GLIBCXX_ASSERTIONS"
+          cmake --build build --target inspect_rows cpptest --parallel 3
+          git diff --exit-code HEAD -- src include tests
+      - name: Run upstream C++ unit tests
+        run: ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Check row grouping against explicit expectations
+        run: |
+          python -u - <<'PY'
+          import subprocess
+
+          def check(text, expected):
+              out = subprocess.check_output(['build/inspect_rows'], text=True, input=text)
+              assert out.splitlines() == expected, (out[:450], expected[:10])
+
+          basic = "id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id Cartn_x Cartn_y Cartn_z"
+          def fields(tags, row):
+              return 'data_one\n' + ''.join('_atom_site.' + k + ' ' + v + '\n' for k,v in zip(tags.split(),row.split(),strict=True))
+
+          for code,expected in [('?', '?'), ('.','?'), ('0','0'), ('-2','-2'), ('123','123')]:
+              check(fields(basic, f"41 C CA . ALA T {code} 2 3 4"), ['M 1','C T',f'R ALA {expected} T 41'])
+          print('CONTROL five non-loop atom records including absent sequence numbers')
+
+          def table(tags,rows):
+              return 'data_rows\nloop_\n' + ''.join('_atom_site.'+k+'\n' for k in tags.split()) + '\n'.join(rows)+'\n'
+
+          more = basic + ' auth_asym_id auth_comp_id auth_seq_id pdbx_PDB_ins_code pdbx_PDB_model_num'
+          rows = [
+           '1 C CA . ALA X 5 0 0 0 A SER 20A ? 1',
+           '2 C CA . SER A 6 0 0 0 ? . 20 a 1',
+           "3 C CA . ALA X 7 0 0 0 'A' SER -8 . 1",
+           '4 C CA . ALA X 8 0 0 0 A SER 0 . 1',
+           '5 C CA . ALA X 9 0 0 0 A SER 20 A 1',
+           '6 C CA . ALA X 10 0 0 0 A ALA 20 A 1',
+           '7 C CA . ALA X 11 0 0 0 B ALA 20 A 1',
+           '8 C CA . ALA X 12 0 0 0 B ALA 20 A 2',
+           '9 C CA . ALA X 13 0 0 0 B ALA 20 A 1',
+           '10 C CA . GLY Y . 0 0 0 A . ? ? 1',
+           '11 C CA . GLY Y ? 0 0 0 A . . . 1',
+           '12 C CA . GLY Y 0 0 0 0 A . . . 1',
+           '13 C CA . GLY Y . 0 0 0 A . ? ? 1',
+          ]
+          check(table(more,rows),['M 1','C A','R SER 20A X 1 2 5','R SER -8 X 3','R SER 0 X 4','R ALA 20A X 6',
+                                 'C B','R ALA 20A X 7','C B','R ALA 20A X 9','C A','R GLY ? Y 10 11 13',
+                                 'R GLY 0 Y 12','M 2','C B','R ALA 20A X 8'])
+          print('CONTROL explicit model, chain, fallback, insertion-code and serial order matched')
+
+          for step in (1,-1):
+              n=4097
+              ids=[step*(i-2048) for i in range(n)]
+              rows=[f'{i+1} C CA . GLY L {k} 0 1 2' for i,k in enumerate(ids+ids[::-1])]
+              ref=['M 1','C L']+[f'R GLY {k} L {i+1} {2*n-i}' for i,k in enumerate(ids)]
+              check(table(basic,rows),ref)
+              print('CONTROL',step,n,'residues followed by a reversed second visit to all rows')
+          PY
