@@ -1,0 +1,28 @@
+name: Test the Python bindings with bounded mmCIF residue lookup
+on:
+  push:
+    branches: ['verify/mmcif-bounds-python-89bdc61']
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build bindings and run Python tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "89bdc619a15d83d62f9bfcc4c5626da032132e42"
+          python -m pip install 'nanobind>=2.4,<4' numpy
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target gemmi_py --parallel 3
+          export PYTHONPATH="$PWD/build/py"
+          python -c 'import gemmi,sys,pathlib,numpy;print("ENV",sys.version,numpy.__version__,gemmi.__file__);assert pathlib.Path(gemmi.__file__).resolve().is_relative_to(pathlib.Path("build/py").resolve())'
+          python -m unittest discover -v -s tests/
