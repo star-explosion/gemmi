@@ -1,7 +1,7 @@
 // Copyright 2017-2023 Global Phasing Ltd.
 
 #include <gemmi/mmcif.hpp>   // for string_to_int
-#include <algorithm>         // for min, max
+#include <algorithm>         // for min
 #include <array>
 #include <cmath>             // for NAN
 #include <unordered_map>
@@ -1049,7 +1049,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
         Model *model = nullptr;
         Chain *chain = nullptr;
         Residue *resi = nullptr;
-        int min_seq_num = 0, max_seq_num = 0;
+        std::unordered_set<int> seen_seq_nums;
         size_t prev_gap = 0;
         const std::string* prev_ins = nullptr;
         std::string model_num;
@@ -1068,6 +1068,7 @@ void read_atom_sites(cif::Block& block, Structure& st) {
             if (!chain || (asym != asym_id.get(prev_gap) && cif::as_string(asym) != chain->name)) {
                 model->chains.emplace_back(cif::as_string(asym));
                 chain = &model->chains.back();
+                seen_seq_nums.clear();
                 resi = nullptr;
             }
             // Adjacent atoms often have identical residue fields.
@@ -1080,11 +1081,8 @@ void read_atom_sites(cif::Block& block, Structure& st) {
                                            cif::as_string(seq_id.get(gap)),
                                            ins);
                 if (!resi || !resi->matches(rid)) {
-                    // A number outside this chain's range cannot match an earlier residue.
-                    const int num = *rid.seqid.num;
-                    if (!resi || num < min_seq_num || num > max_seq_num) {
-                        min_seq_num = resi ? std::min(min_seq_num, num) : num;
-                        max_seq_num = resi ? std::max(max_seq_num, num) : num;
+                    // Only repeated numbers need a full check of the residue identity.
+                    if (seen_seq_nums.insert(*rid.seqid.num).second) {
                         chain->residues.emplace_back(rid);
                         resi = &chain->residues.back();
                     } else {
