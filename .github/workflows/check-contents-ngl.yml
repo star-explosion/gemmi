@@ -1,0 +1,161 @@
+name: Check mmCIF parsing against ed4fbd9 using GCC and Clang with extra warnings
+on:
+  push:
+    branches: ['verify/mmcif-new-base-ed4fbd9']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['g++', 'clang++']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e1e304b94390e36d3e762bc4f5b94e7d4062358b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both readers and C++ tests
+        run: |
+          git rev-parse HEAD
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          test "$(git rev-parse HEAD)" = "e1e304b94390e36d3e762bc4f5b94e7d4062358b"
+          test "$(git rev-parse HEAD^^)" = "ed4fbd9c3c80569971b4ae96284abe4278bb0ae8"
+          ${{ matrix.cxx }} --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            gemmi::cif::Document doc;
+            if (mode != "file") doc = gemmi::read_cif_gz(path);
+            if (mode == "dump") {
+              gemmi::Structure st;
+              try {
+                st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              } catch (const std::exception& e) {
+                std::cerr << e.what();
+                return 3;
+              }
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag)
+                              << (r.seqid.icode == ' ' ? " none" : " ins") << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << ' '
+                                << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            for (int i = 0; i < repeats; ++i) {
+              auto start = std::chrono::steady_clock::now();
+              auto st = mode == "build" ? gemmi::make_structure_from_block(doc.blocks.at(0))
+                                         : gemmi::make_structure(gemmi::read_cif_gz(path));
+              auto end = std::chrono::steady_clock::now();
+              count += st.models.at(0).chains.at(0).residues.size();
+              std::cout << std::chrono::duration<double,std::milli>(end - start).count() << '\n';
+            }
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^^ -- src/mmcif.cpp include/gemmi/seqid.hpp
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14 -DEXTRA_WARNINGS=ON
+          cmake --build build --target lookup gemmi-contents --parallel 4
+          cp build/lookup before
+          cp build/gemmi-contents contents-before
+          test "$(git rev-parse HEAD^)" = "cc24e50ad098636161db93983cecd7d4b4787e1e"
+          git restore --source=HEAD -- src/mmcif.cpp include/gemmi/seqid.hpp
+          git diff --exit-code HEAD -- src tests include
+          set -o pipefail
+          cmake --build build --target lookup gemmi-contents cpptest --parallel 4 2>&1 | tee compilation.txt
+          if grep -E "(src/mmcif|tests/cif)\.cpp:[0-9]+:[0-9]+: warning:" compilation.txt; then exit 1; fi
+          cp build/lookup after
+          cp build/gemmi-contents contents-after
+          git log -3 --format=%H
+          echo 'CONTROL before = upstream, after = candidate'
+      - name: Test candidate
+        run: |
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Download the three original NGL mmCIF fixtures
+        run: |
+          for name in 4UJD 4V60 3j3y; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name.cif.gz" -o "$name.cif.gz"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" -eq 5277895
+          test "$(wc -c < 4V60.cif.gz)" -eq 5586679
+          test "$(wc -c < 3j3y.cif.gz)" -eq 45286939
+          grep -m1 'model name' /proc/cpuinfo
+          sed -n '1p' /proc/meminfo
+      - name: Compare structure hierarchy and atom fields and measure contents and conversion separately
+        run: |
+          python3 -u - <<'PY'
+          import filecmp, gzip, os, shutil, statistics, subprocess, time
+          from pathlib import Path
+          readers=['before','after']
+          for code in ('4UJD','4V60','3j3y'):
+              z=Path(code+'.cif.gz')
+              f=z.with_suffix('')
+              with gzip.open(z,'rb') as src, f.open('wb') as dst:
+                  shutil.copyfileobj(src,dst)
+              print('INPUT',code,'gzip',z.stat().st_size,'plain',f.stat().st_size)
+              for i,reader in enumerate(readers):
+                  with open(reader+'.txt','wb') as out:
+                      subprocess.run(['./'+reader,str(f),'dump','1'],stdout=out,check=True)
+              assert filecmp.cmp('before.txt','after.txt',shallow=False)
+              rows={k:0 for k in (b'M ',b'C ',b'R ',b'A ')}
+              with open('before.txt','rb') as data:
+                  for l in data:rows[l[:2]]+=1
+              assert min(rows.values())>=1
+              print('MATCH',code,'model chain residue atom fields',*rows.values())
+              ref=None
+              for path in (z,f):
+                  clock=[[],[]]
+                  for r in range(9):
+                      for i in ((0,1)if r%2 else (1,0)):
+                          cmd=['./contents-'+readers[i],str(path)]
+                          t=time.perf_counter()
+                          p=subprocess.run(cmd,capture_output=True,check=True)
+                          elapsed=(time.perf_counter()-t)*1000
+                          if ref is None:ref=p.stdout
+                          assert ref and ref==p.stdout,(path,i,r)
+                          if r==0 and i==1:msg=p.stderr
+                          assert p.stderr==msg,(path,i,r)
+                          if r:clock[i].append(elapsed)
+                  a,b=map(statistics.median,clock)
+                  print('SAMPLES',path,[[round(t,3)for t in v]for v in clock])
+                  print('RESULT contents',path,'ms',round(a,3),round(b,3),'saved pct',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*clock)),len(clock[0]))
+              clock=[[],[]]
+              for r in range(2):
+                  for i in ((0,1) if r==0 else (1,0)):
+                      out=subprocess.check_output(['./'+readers[i],str(f),'build','5'],text=True)
+                      samples=[float(v) for v in out.split()]
+                      assert len(samples)==5 and min(samples)>0
+                      clock[i].extend(samples[1:])
+              a,b=map(statistics.median,clock)
+              print('SAMPLES build',f,clock)
+              print('RESULT from block',f,'ms',round(a,3),round(b,3),'saved pct',round(100*(1-b/a),2),'2 processes per revision, 4 timed builds each')
+          print('MATCH all three inputs and both versions, CLI stdout and stderr for every pair, stdout across encodings')
+          PY
