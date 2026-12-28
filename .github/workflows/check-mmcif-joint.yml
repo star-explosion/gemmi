@@ -1,0 +1,127 @@
+name: Verify the mmCIF reader alongside three pending changes
+on:
+  push:
+    branches: ['verify/mmcif-four-way-e1e304b']
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: ed4fbd9c3c80569971b4ae96284abe4278bb0ae8
+      TIP: e1e304b94390e36d3e762bc4f5b94e7d4062358b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e1e304b94390e36d3e762bc4f5b94e7d4062358b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check all orders and isolate test include overlaps
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/487/head:refs/check/487 refs/pull/519/head:refs/check/519 refs/pull/520/head:refs/check/520
+          python -u - <<'PY'
+          import itertools, os, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          base=os.environ['BASE']
+          revisions={'487':'510aa80b7bb927441e5eeeb40e7faff01913e1d7',
+                     '519':'ece9142d72e545fae3de3e0427220248ef33f9ea',
+                     '520':'330673c6c4900f1ffe46f43dd5c5cb6f3f09050d',
+                     'reader':os.environ['TIP']}
+          key='reader'
+          path='tests/cif.cpp'
+          def split(src):
+              header,sep,rest=src.partition('namespace cif = gemmi::cif;')
+              assert sep and '<<<<<<<' not in rest and '>>>>>>>' not in rest
+              assert all(not l.strip() or l.startswith(('#include ','<<<<<<<','=======','>>>>>>>')) for l in header.splitlines()),header
+              return [l for l in header.splitlines() if l.startswith('#include ')],sep+rest
+          for n in ('487','519','520'):
+              assert git('rev-parse','refs/check/'+n)==revisions[n]
+          for n,rev in revisions.items():
+              mergebase=git('merge-base',base,rev)
+              changed=git('diff','--name-only',mergebase,rev).splitlines()
+              assert all(p=='docs/mol.rst' or (p.startswith(('src/','tests/','python/','include/gemmi/')) and p.endswith(('.cpp','.hpp','.py'))) for p in changed),changed
+              print('INPUT',n,rev,changed)
+          results={}
+          seen=set()
+          def combine(order):
+              current=base
+              for i,n in enumerate(order):
+                  group=frozenset(order[:i+1])
+                  rev=revisions[n]
+                  proc=sp.run(['git','merge-tree','--write-tree','--name-only',current,rev],capture_output=True,text=True)
+                  assert proc.returncode in (0,1),proc.stderr
+                  tree,*conflicts=proc.stdout.split('\n\n',1)[0].splitlines()
+                  if conflicts:
+                      print('CONTROL conflict',order[:i+1],conflicts)
+                      assert conflicts==[path] and {'519','520'}<=group and n in ('519','520')
+                      seen.add(n)
+                  # Only reconcile the include list. Never rewrite test bodies or production code.
+                  src=sp.check_output(['git','show',tree+':'+path],text=True)
+                  header,body=split(src)
+                  if {'519','520'}<=group or {'519',key}<=group:
+                      source519=sp.check_output(['git','show',revisions['519']+':'+path],text=True)
+                      pre=source519.split('namespace cif = gemmi::cif;')[0]
+                      if '520' in group:
+                          pre=pre.replace('#include <gemmi/json.hpp>', '#include <gemmi/cif.hpp>\n#include <gemmi/json.hpp>')
+                      final=pre+body
+                      clean,_=split(final)
+                      assert len(set(clean))==len(clean) and set(clean)==set(header)
+                      if src!=final:
+                          git('read-tree',tree)
+                          Path(path).write_text(final)
+                          git('add','--',path)
+                          tree=git('write-tree')
+                  if group in results:
+                      assert tree==results[group],(order,group,git('diff','--stat',results[group],tree))
+                  results[group]=tree
+                  current=git('commit-tree',tree,'-p',current,'-p',rev,'-m','Check '+' '.join(order[:i+1]))
+              return current
+          for order in itertools.permutations(revisions):
+              current=combine(order)
+          pre=results[frozenset(('487','519','520'))]
+          post=results[frozenset(revisions)]
+          assert len(results)==15 and seen=={'519','520'}
+          assert git('diff','--name-only',pre,post).splitlines()==['src/mmcif.cpp',path]
+          def changes(a,b):
+              return [s for s in git('diff','-U0',a,b).splitlines() if s.startswith(('+','-')) and not s.startswith(('+++','---')) and s!='+#include <gemmi/mmcif.hpp>']
+          assert changes(base,revisions[key])==changes(pre,post)
+          git('diff','--check',pre,post)
+          git('restore','--source='+current,'--staged','--worktree','--','.')
+          git('switch','--detach',current)
+          assert not git('status','--porcelain')
+          print('MATCH 24 orders, all 15 subsets identical after include reconciliation, candidate edits preserved',pre,post)
+          PY
+      - name: Compile the combined reader, C++ tests and Python module
+        run: |
+          set -eu
+          python -m pip install 'nanobind>=2.4,<4' numpy
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target cpptest gemmi_py --parallel 3
+          git diff --exit-code HEAD -- src include tests python
+      - name: Run the C++ tests and verify expected cases were compiled
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+          exe=$(find build -type f -name cpptest -executable | head -1)
+          "$exe" --list-test-cases > cases.txt
+          grep -F 'mmCIF residue fields changing between consecutive atoms' cases.txt
+          grep -F 'atom-site round-trip precision' cases.txt
+          grep -F 'syntax check at loop boundaries' cases.txt
+      - name: Test the combined Python module and verify the new tests ran
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/build/py"
+          python -c 'import gemmi,sys,pathlib,numpy;print("ENV",sys.version,numpy.__version__,gemmi.__file__);assert pathlib.Path(gemmi.__file__).resolve().is_relative_to(pathlib.Path("build/py").resolve())'
+          python -m unittest discover -v -s tests/ 2>&1 | tee results.txt
+          grep -E '^test_round_trip_precision .* ok$' results.txt
+          test "$(grep -Ec '^test_(seqadv_|no_seqadv|struct_ref_seq_dif_to_pdb).* ok$' results.txt)" -ge 8
