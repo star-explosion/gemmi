@@ -1,0 +1,121 @@
+name: Compare Gemmi mmCIF conversions and round trips on structural fixtures
+on:
+  push:
+    branches: ['verify/mmcif-export-1d691fd']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compile the same command on each revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1d691fd491f89e07d8a04716facfabbc0358e638
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          g++ --version
+          grep -m1 'model name' /proc/cpuinfo
+          git restore --source=HEAD^^ -- src/mmcif.cpp tests/cif.cpp
+          git diff --exit-code HEAD^^
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          cmake --build build --target gemmi-convert --parallel 4
+          cp build/gemmi-convert upstream
+          git restore --source=HEAD -- src/mmcif.cpp tests/cif.cpp
+          git diff --exit-code HEAD
+          cmake --build build --target gemmi-convert --parallel 4
+          cp build/gemmi-convert candidate
+          ! cmp -s upstream candidate
+      - name: Compare PDB, CIF and mmJSON conversions and read the serialized structures again
+        run: |
+          python3 -u - <<'PY'
+          import gzip, json, subprocess
+          from pathlib import Path
+          def convert(exe, path, dest, options):
+              p=subprocess.run(['./'+exe,*options,str(path),str(dest)],capture_output=True,check=True)
+              data=dest.read_bytes()
+              assert data
+              return data,p.stdout,p.stderr
+          def compare(path,fmt,options=()):
+              a=convert('upstream',path,Path('upstream.'+fmt),options)
+              b=convert('candidate',path,Path('candidate.'+fmt),options)
+              assert a==b,(path,fmt,options)
+              return b[0]
+          def pdb_ids(data):
+              return [(line[12:16],line[16:17],line[17:20],line[20:22],line[22:26],line[26:27])for line in data.splitlines() if line.startswith((b'ATOM  ',b'HETATM'))]
+          sources=[Path('tests/1pfe.cif.gz'),Path('tests/5i55.cif')]
+          for name in ['1orc','4hhh_frag','4oz7','5cvz_final','5e5z','rnase_frag','1lzh']:
+              origin=Path('tests/'+name+('.pdb.gz' if name=='1lzh' else '.pdb'))
+              cif=Path(name+'.cif')
+              convert('upstream',origin,cif,())
+              sources.append(cif)
+          pairs=0
+          for i,src in enumerate(sources):
+              versions=[src]
+              plain=gzip.decompress(src.read_bytes()) if src.suffix=='.gz' else src.read_bytes()
+              crlf=Path('dos'+str(i)+'.cif.gz')
+              crlf.write_bytes(gzip.compress(plain.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')))
+              versions.append(crlf)
+              for path in versions:
+                  pdb=compare(path,'pdb')
+                  atoms=pdb_ids(pdb)
+                  assert atoms
+                  if src.name=='1orc.cif':
+                      expected=pdb_ids(Path('tests/1orc.pdb').read_bytes())
+                      assert atoms==expected
+                      assert any(x[5]==b'A' and x[4].strip()==b'56' for x in atoms)
+                      print('IDENTITY 1orc',len(atoms),'ordered atom names, altlocs, residues, chains, numbers, insertions',sum(x[-1]!=b' 'for x in atoms))
+                  pairs+=1
+                  for fmt in ('cif','json'):
+                      data=compare(path,fmt)
+                      if fmt=='json':
+                          block=next(iter(json.loads(data).values()))
+                          assert len(block['atom_site']['id'])==len(atoms)
+                      reread=Path('serialized.'+fmt)
+                      reread.write_bytes(data)
+                      check=compare(reread,'pdb')
+                      assert len(pdb_ids(check))==len(atoms)
+                      pairs+=2
+                  print('MATCH',path,len(atoms),len(pdb))
+          print('TOTAL',len(sources),pairs)
+          PY
+      - name: Compare elapsed time of complete mmCIF read and write commands
+        run: |
+          set -euo pipefail
+          for name in 4UJD 4V60; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name.cif.gz" -o "$name.cif.gz"
+            gzip -dk "$name.cif.gz"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" -eq 5277895
+          test "$(wc -c < 4V60.cif.gz)" -eq 5586679
+          python3 -u - <<'PY'
+          import time,statistics,subprocess,filecmp
+          from pathlib import Path
+          for code in ('4UJD','4V60'):
+              for ext in ('.cif','.cif.gz'):
+                  path=code+ext
+                  times=[[],[]]
+                  for r in range(11):
+                      status={}
+                      for i in ((0,1) if r%2 else (1,0)):
+                          exe=('upstream','candidate')[i]
+                          cmd=['./'+exe,path,exe+'.cif']
+                          start=time.perf_counter()
+                          p=subprocess.run(cmd,capture_output=True,check=True)
+                          elapsed=(time.perf_counter()-start)*1000
+                          if r: times[i].append(elapsed)
+                          status[i]=(p.stdout,p.stderr)
+                      assert status[0]==status[1]
+                      assert Path('candidate.cif').stat().st_size>1000000
+                      filecmp.clear_cache()
+                      assert filecmp.cmp('upstream.cif','candidate.cif',shallow=False)
+                  a,b=map(statistics.median,times)
+                  print('RESULT',path,'output',Path('candidate.cif').stat().st_size,'ms',a,b,'savings',100*(1-b/a),'wins',sum(x>y for x,y in zip(*times)),times)
+          PY
