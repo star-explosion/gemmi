@@ -1,0 +1,105 @@
+name: Check the mmCIF reader on Windows and alongside syntax changes
+on:
+  push:
+    branches: ['verify/mmcif-windows-1d691fd']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      SKBUILD_CMAKE_ARGS: "-DFETCH_ZLIB_NG=ON"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - name: Verify the two changes on master
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1d691fd491f89e07d8a04716facfabbc0358e638
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+      - name: Build and run upstream Windows Python tests
+        run: |
+          python -m pip install -v .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install numpy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -c "import gemmi,numpy,pathlib,sys;print('ENV',sys.version,gemmi.__version__,gemmi.__file__,numpy.__version__);assert 'site-packages' in pathlib.Path(gemmi.__file__).parts"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -v -s tests/
+      - name: Test interleaved residues, chain changes and insertion codes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import gemmi
+          from pathlib import Path
+          src=Path('tests/cif.cpp').read_text()
+          text=src.split('TEST_CASE("mmCIF residue fields changing between consecutive atoms")')[1].split('R"(')[1].split(')"')[0]
+          st=gemmi.make_structure_from_block(gemmi.cif.read_string(text).sole_block())
+          serials=[[[[a.serial for a in r] for r in c] for c in m] for m in st]
+          print('CHECK',serials)
+          assert serials==[[[[1,2],[3,6],[4],[5]],[[7,8]]],[[[9]]]]
+          PY
+      - name: Test the documentation examples
+        working-directory: docs
+        run: |
+          python -m pip install sphinx sphinx-inline-tabs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          sphinx-build -M doctest . _build -n -E
+  cpp:
+    runs-on: windows-2022
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare both merge orders and verify the reader diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          tip=1d691fd491f89e07d8a04716facfabbc0358e638
+          base=90b4b65d8c098c686c6cefe2d126561f016dfded
+          other=330673c6c4900f1ffe46f43dd5c5cb6f3f09050d
+          test "$(git rev-parse HEAD)" = "$tip"
+          test "$(git rev-parse HEAD^^)" = "$base"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/520/head:refs/check/520
+          test "$(git rev-parse refs/check/520)" = "$other"
+          test "$(git diff --name-only "$base...$other")" = "$(printf 'include/gemmi/cif.hpp\ntests/cif.cpp')"
+          tree=$(git merge-tree --write-tree "$tip" "$other")
+          test "$tree" = "$(git merge-tree --write-tree "$other" "$tip")"
+          test "$(git rev-parse "$tree:src/mmcif.cpp")" = "$(git rev-parse "$tip:src/mmcif.cpp")"
+          parent=$(git merge-tree --write-tree "$base" "$other")
+          test "$(git diff --name-only "$parent" "$tree")" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          git diff --check "$parent" "$tree"
+          git restore --source="$tree" --worktree --staged -- .
+          test "$(git write-tree)" = "$tree"
+          echo "MATCH Both merge orders produce $tree"
+      - name: Build C++ unit tests with MSVC
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF -DFETCH_ZLIB_NG=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target cpptest --parallel 4
+      - name: Run both new tests explicitly and check the full suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(find build -iname cpptest.exe -type f -print -quit)
+          test -n "$exe"
+          "$exe" --list-test-cases > cases.txt
+          grep -F 'mmCIF residue fields changing between consecutive atoms' cases.txt
+          grep -F 'syntax check at loop boundaries' cases.txt
+          "$exe" --test-case="*mmCIF residue fields changing*,*syntax check at loop boundaries*" --no-colors | tee checks.txt
+          grep -E 'test cases: *2 .*2 passed' checks.txt
+          ctest --test-dir build -C Release -R '^cpptest$' --output-on-failure --no-tests=error -V
