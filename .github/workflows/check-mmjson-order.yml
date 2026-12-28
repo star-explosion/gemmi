@@ -1,0 +1,176 @@
+name: Compare mmCIF and mmJSON residue groups with repeated visits
+on:
+  push:
+    branches: ['verify/mmjson-order-89bdc61']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['clang++']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both readers and C++ tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "89bdc619a15d83d62f9bfcc4c5626da032132e42"
+          test "$(git rev-parse HEAD^^)" = "5fa8519b2daf7934dd1c2b274d3316c0edc76554"
+          ${{ matrix.cxx }} --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmread.hpp>
+          #include <fstream>
+          #include <iomanip>
+          #include <iostream>
+          #include <iterator>
+          #include <string>
+          #include <vector>
+          int main(int argc, char** argv) {
+            if (argc != 3) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            gemmi::Structure st;
+            if (mode == "file") {
+              st = gemmi::read_structure_file(path);
+            } else {
+              std::ifstream in(path, std::ios::binary);
+              std::vector<char> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+              const auto size = buf.size();
+              buf.resize(size + 64, 0);
+              st = gemmi::read_structure_from_memory(buf.data(), size, path);
+            }
+            std::cout << std::setprecision(17);
+            for (const auto& m : st.models) {
+              std::cout << "M " << m.num << '\n';
+              for (const auto& c : m.chains) {
+                std::cout << "C " << c.name << '\n';
+                for (const auto& r : c.residues) {
+                  std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                            << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag)
+                            << (r.seqid.icode == ' ' ? " none" : " ins") << '\n';
+                  for (const auto& a : r.atoms)
+                    std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                              << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << ' '
+                              << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                              << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                              << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                              << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                }
+              }
+            }
+            return 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^^ -- src/mmcif.cpp include/gemmi/seqid.hpp
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14 -DEXTRA_WARNINGS=ON
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          test "$(git rev-parse HEAD^)" = "a9f551f176af1b87e970f6dbf0c657ed2aaaae7e"
+          git restore --source=HEAD -- src/mmcif.cpp include/gemmi/seqid.hpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target lookup cpptest --parallel 4
+          cp build/lookup after
+          git log -3 --format=%H
+          echo 'CONTROL before = upstream, after = candidate'
+      - name: Test candidate
+        run: |
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Compare both public APIs and check independent residue assignments
+        run: |
+          python3 -u - <<'PY'
+          import gzip, itertools, json, random, subprocess
+          from pathlib import Path
+          seen=0
+          def check(path):
+              global seen
+              dumps=[subprocess.check_output(['./'+exe,str(path),mode]) for exe in ('before','after') for mode in ('file','memory')]
+              assert dumps[0] and all(x==dumps[0] for x in dumps),path
+              seen+=1
+              return dumps[0]
+
+          def serials(data):
+              groups=[]
+              for line in data.splitlines():
+                  if line.startswith(b'R '):groups.append([])
+                  if line.startswith(b'A '):groups[-1].append(int(line.split()[1]))
+              return groups
+
+          for name in ('1pfe','3wup'):
+              inp=Path('tests/'+name+'.json')
+              buf=inp.read_bytes() if inp.exists() else gzip.decompress(Path(str(inp)+'.gz').read_bytes())
+              obj=json.loads(buf)
+              t=next(iter(obj.values()))['atom_site']
+              n=len(t['id'])
+              assert len(set(map(int,t['id'])))==n
+              path=Path(name+'.json')
+              path.write_bytes(buf)
+              result=check(path)
+              assert sum(map(len,serials(result)))==n
+              print('ORIGINAL',name,'mmJSON',n,len(serials(result)))
+              if name=='1pfe':
+                  cif=Path(name+'.cif')
+                  cif.write_bytes(gzip.decompress(Path('tests/1pfe.cif.gz').read_bytes()))
+                  st=check(cif)
+                  print('ORIGINAL',name,'mmCIF',sum(map(len,serials(st))),len(serials(st)))
+              def identity(i):
+                  return (str(t['auth_seq_id'][i]),t['auth_comp_id'][i],t['pdbx_PDB_ins_code'][i])
+              def chain(i):
+                  return (t['pdbx_PDB_model_num'][i],t['auth_asym_id'][i])
+              def group(rows):
+                  by_id={}
+                  for i in rows:
+                      by_id.setdefault(identity(i),[]).append(i)
+                  return list(by_id.values())
+              runs=[list(it) for _,it in itertools.groupby(range(n),chain)]
+              for kind in ('native','interleave','descending','alternate_last','shuffled'):
+                  rows=[]
+                  want=[]
+                  returns=0
+                  for run in runs:
+                      take=list(run)
+                      if kind in ('interleave','descending'):
+                          items=group(run)
+                          if kind=='descending':items.sort(key=lambda v:-int(t['auth_seq_id'][v[0]]))
+                          take=[i for part in itertools.zip_longest(*items) for i in part if i is not None]
+                      if kind=='alternate_last':
+                          take.sort(key=lambda i:bool(t['label_alt_id'][i]))
+                      if kind=='shuffled':
+                          random.Random(17).shuffle(take)
+                      assert sorted(take)==run
+                      groups=group(take)
+                      returns+=len(list(itertools.groupby(take,identity)))-len(groups)
+                      want.extend([[int(t['id'][i])for i in ids]for ids in groups])
+                      rows.extend(take)
+                  if kind in ('interleave','descending','shuffled'):assert returns>0
+                  for layout in ('auth','no_ins','two_models'):
+                      cols={k:[v[i]for i in rows]for k,v in t.items()}
+                      if layout=='no_ins':
+                          del cols['pdbx_PDB_ins_code']
+                      if layout=='two_models':
+                          for k,v in cols.items():
+                              v.extend([2]*n if k=='pdbx_PDB_model_num' else list(v))
+                      expected=want*(2 if layout=='two_models' else 1)
+                      path.write_text(json.dumps({'data_probe':{'atom_site':cols}},separators=(',',':')))
+                      a=check(path)
+                      assert serials(a)==expected,(name,kind,layout,len(serials(a)),len(expected),serials(a)[:2],expected[:2])
+                      def field(v):
+                          if v is None:return '?'
+                          raw=str(v)
+                          assert raw and not any(c.isspace()for c in raw) and raw[0] not in "'\";#_$"
+                          return raw
+                      cif=Path(name+'.cif')
+                      cif.write_text("data_probe\nloop_\n"+''.join('_atom_site.'+k+'\n'for k in cols)+''.join(' '.join(map(field,vals))+'\n'for vals in zip(*cols.values())))
+                      b=check(cif)
+                      assert serials(b)==expected,(name,kind,layout)
+                      assert a==b,(name,kind,layout,[(x,y)for x,y in zip(a.splitlines(),b.splitlines())if x!=y][:1])
+                  print('ORDER',name,kind,n,'groups',len(want),'nonadjacent returns',returns)
+          assert seen==63
+          print('MATCH',seen,'inputs (3 original, 60 constructed), two versions, two entry points, 60 independent serial-group checks')
+          PY
