@@ -1,0 +1,255 @@
+name: Compare original and interleaved atom records across mmCIF fixtures
+on:
+  push:
+    branches: ['verify/mmcif-revisit-corpus-89bdc61']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['clang++']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 89bdc619a15d83d62f9bfcc4c5626da032132e42
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both readers and C++ tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "89bdc619a15d83d62f9bfcc4c5626da032132e42"
+          test "$(git rev-parse HEAD^^)" = "5fa8519b2daf7934dd1c2b274d3316c0edc76554"
+          ${{ matrix.cxx }} --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            gemmi::cif::Document doc;
+            if (mode != "file") doc = gemmi::read_cif_gz(path);
+            if (mode == "dump") {
+              gemmi::Structure st;
+              try {
+                st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              } catch (const std::exception& e) {
+                std::cerr << e.what();
+                return 3;
+              }
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag)
+                              << (r.seqid.icode == ' ' ? " none" : " ins") << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << ' '
+                                << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) {
+              auto st = mode == "build" ? gemmi::make_structure_from_block(doc.blocks.at(0))
+                                         : gemmi::make_structure(gemmi::read_cif_gz(path));
+              count += st.models.at(0).chains.at(0).residues.size();
+            }
+            auto end = std::chrono::steady_clock::now();
+            std::cout << std::chrono::duration<double,std::milli>(end - start).count() / repeats << '\n';
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^^ -- src/mmcif.cpp include/gemmi/seqid.hpp
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14 -DEXTRA_WARNINGS=ON
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          test "$(git rev-parse HEAD^)" = "a9f551f176af1b87e970f6dbf0c657ed2aaaae7e"
+          git restore --source=HEAD -- src/mmcif.cpp include/gemmi/seqid.hpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target lookup cpptest --parallel 4
+          cp build/lookup after
+          git log -3 --format=%H
+          echo 'CONTROL before = upstream, after = candidate'
+      - name: Test candidate
+        run: |
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Build a separate diagnostic that checks every bypass against the original search
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/mmcif.cpp")
+          s=p.read_text()
+          pivot='void read_atom_sites(cif::Block& block, Structure& st) {'
+          assert s.count(pivot)==1
+          s='#include <iostream>\n'+s.replace(pivot,pivot+"""
+              unsigned long long inputs=0, parses=0, lookups=0, bypassed=0;
+              unsigned long long comparisons=0, saved=0, revisits=0, interior=0;
+              size_t longest=0;
+          """)
+          def add(needle,code):
+              global s
+              assert s.count(needle)==1,needle
+              s=s.replace(needle,needle+'\n'+code)
+          add('const std::string& asym = asym_id.get(gap);','            ++inputs;')
+          add('prev_gap = gap;', '                ++parses;')
+          # Compute what the upstream linear scan would do for the same residue request.
+          add('const int num = *rid.seqid.num;',"""
+                              ++lookups;
+                              const auto& residues = chain->residues;
+                              size_t examined = 0;
+                              bool matched = false;
+                              for (const Residue& old : residues) {
+                                  ++examined;
+                                  if (old.matches(rid)) { matched=true; break; }
+                              }
+                              comparisons += examined;
+                              revisits += matched;
+                              if (resi && min_seq_num < num && num < max_seq_num) ++interior;
+          """)
+          add('if (!resi || num < min_seq_num || num > max_seq_num) {',"""
+                                  if (matched) fail("bypassed an existing residue");
+                                  ++bypassed;
+                                  saved += examined;
+          """)
+          # Report when the last atom is visited.
+
+          pos=s.index('            Atom atom;',s.index(pivot))
+          s=s[:pos]+"""
+                      longest = std::max(longest, chain->residues.size());
+                      if (inputs == atom_table.length())
+                          std::cerr << "COUNTS " << inputs << ' ' << parses << ' ' << lookups << ' ' << bypassed << ' ' << comparisons << ' ' << saved << ' ' << longest << ' ' << revisits << ' ' << interior << '\\n';
+          """+s[pos:]
+          p.write_text(s)
+          PY
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup diagnostic
+          git restore --source=HEAD -- src/mmcif.cpp
+          git diff --exit-code HEAD -- src tests include
+      - name: Compare residue grouping and time uninstrumented readers
+        run: |
+          mkdir corpus
+          python3 -u - <<'PY'
+          samples=[('0_0_1a4w', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/1a4w.cif', 315996), ('0_1_1fdo', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/1fdo.cif', 672804), ('0_2_1j59', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/1j59.cif', 562624), ('0_3_2kc9', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/2kc9.cif', 3135211), ('0_4_5pti', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/5pti.cif', 139785), ('0_5_5pti_noid', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-integrationtest/src/test/resources/5pti_noid.cif', 3547), ('0_25_1hh0_4char', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/1hh0_4char.cif.gz', 22814), ('0_26_4hhb', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/4hhb.cif.gz', 165850), ('0_27_AF-V9WDR2-F1-model_v4', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/AF-V9WDR2-F1-model_v4.cif', 139773), ('0_28_ligandTest', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/ligandTest.cif.gz', 29949), ('0_29_4a10_short', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/org/biojava/nbio/structure/io/4a10_short.cif.gz', 26362), ('0_30_4lup_phenix_output', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/org/biojava/nbio/structure/io/4lup_phenix_output.cif.gz', 152639), ('0_32_1stp_v4', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/org/biojava/nbio/structure/io/mmcif/1stp_v4.cif', 136568), ('0_33_1stp_v5', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/org/biojava/nbio/structure/io/mmcif/1stp_v5.cif', 128420), ('0_34_4CUP', 'https://raw.githubusercontent.com/biojava/biojava/f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6/biojava-structure/src/test/resources/org/biojava/nbio/structure/io/mmtf/4CUP.cif', 243807), ('1_1_1bna', 'https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1bna.cif', 91289), ('1_2_1ffk', 'https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1ffk.cif.gz', 1899908), ('1_3_1kip', 'https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/mmcif/tests/data/1kip.cif', 329274), ('1_9_ADH041', 'https://raw.githubusercontent.com/rcsb/py-mmcif/0d08851b54253d6a37a1a4336a92d10a557ceb52/modules/cpp-mmciflib-test/test/ADH041.cif', 21956), ('2_0_1bna_confal_pyramids', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/data/examples/1bna_confal_pyramids.cif', 124676), ('2_1_1cbs_updated', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/data/examples/1cbs_updated.cif', 155169), ('2_2_1crn', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/data/examples/1crn.cif', 55925), ('2_3_1grm_updated', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/data/examples/1grm_updated.cif', 150404), ('2_4_7qpd_fw2', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/data/examples/7qpd.fw2.cif', 1807558), ('2_9_1EHZ', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/1EHZ.cif.gz', 59064), ('2_10_1FIN', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/1FIN.cif.gz', 245012), ('2_11_2OCJ', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/2OCJ.cif.gz', 174304), ('2_12_3AVE', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/3AVE.cif.gz', 194820), ('2_13_3SGJ', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/3SGJ.cif.gz', 273358), ('2_14_4HHB', 'https://raw.githubusercontent.com/molstar/molstar/f8aeb7fad86d44099d7c17647257e206aac4ba0c/packages/seq/examples/fixtures/structures/4HHB.cif.gz', 188755), ('3_0_1cbs', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/examples/1cbs.cif.gz', 37409), ('3_2_1cbs-dssp', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/1cbs-dssp.cif', 180865), ('3_3_1juh', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/1juh.cif.gz', 327860), ('3_4_2bi3', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/2bi3.cif.gz', 165649), ('3_5_3bwh', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/3bwh.cif.gz', 117008), ('3_6_476d', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/476d.cif.gz', 40186), ('3_7_4wvp', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/4wvp.cif.gz', 106239), ('3_16_9d3j_fixDMC', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/reconstruct/9d3j_fixDMC.cif', 710830), ('3_17_cif2fasta-1cbs_insert', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/reconstruct/cif2fasta-1cbs_insert.cif', 129052), ('3_18_cif2fasta-1cbs_mutate', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/reconstruct/cif2fasta-1cbs_mutate.cif', 124459), ('3_19_cif2fasta-1cbs_mutate_extend', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/reconstruct/cif2fasta-1cbs_mutate_extend.cif', 129899), ('3_20_phenix', 'https://raw.githubusercontent.com/pdb-redo/libcifpp/20971e1ee96beefc3a7bf2427cfbb09027b4ecde/test/reconstruct/phenix.cif', 809357), ('4_2_1LVZ', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1LVZ.cif', 365066), ('4_3_1M4X', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1M4X.cif', 1033667), ('4_4_1QL2', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1QL2.cif', 121180), ('4_5_1U19', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1U19.cif', 721635), ('4_6_1ema', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1ema.cif', 234602), ('4_7_1sfi', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/1sfi.cif', 267952), ('4_8_3BEP', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3BEP.cif', 803428), ('4_9_3PQR', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3PQR.cif', 363481), ('4_10_3SN6', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3SN6.cif', 2187159), ('4_11_3ek3', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3ek3.cif', 237005), ('4_12_3nzd', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3nzd.cif', 252828), ('4_13_3str', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/3str.cif', 216737), ('4_14_4UJD', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/4UJD.cif.gz', 5277895), ('4_15_4V60', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/4V60.cif.gz', 5586679), ('4_16_4YVS', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/4YVS.cif', 2912027), ('4_17_4ZKK', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/4ZKK.cif', 92904), ('4_18_4opj', 'https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/4opj.cif', 651609), ('5_0_AF-Q60392-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/AF-Q60392-F1-model_v1.cif', 228235), ('5_2_AF-Q9RQP8-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9RQP8-F1-model_v1.cif.gz', 23744), ('5_3_AF-Q9RQP9-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9RQP9-F1-model_v1.cif.gz', 83806), ('5_4_AF-Q9RQQ0-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9RQQ0-F1-model_v1.cif.gz', 40278), ('5_5_AF-Q9ZAH5-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9ZAH5-F1-model_v1.cif.gz', 75539), ('5_6_AF-Q9ZAH6-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9ZAH6-F1-model_v1.cif.gz', 26730), ('5_7_AF-Q9ZNI1-F1-model_v1', 'https://raw.githubusercontent.com/rcsb/py-rcsb_utils_dictionary/90ff29d2af9d8238cb14ae709ad349da8ae954dc/rcsb/utils/tests-dictionary/test-data/AF/AF-Q9ZNI1-F1-model_v1.cif.gz', 76216), ('6_2_1pfe', 'https://raw.githubusercontent.com/project-gemmi/gemmi/5fa8519b2daf7934dd1c2b274d3316c0edc76554/tests/1pfe.cif.gz', 26819), ('6_5_3dg1_final', 'https://raw.githubusercontent.com/project-gemmi/gemmi/5fa8519b2daf7934dd1c2b274d3316c0edc76554/tests/3dg1_final.cif', 19473), ('6_8_5i55', 'https://raw.githubusercontent.com/project-gemmi/gemmi/5fa8519b2daf7934dd1c2b274d3316c0edc76554/tests/5i55.cif', 77527)]
+          from pathlib import Path
+          from itertools import groupby
+          from concurrent.futures import ThreadPoolExecutor
+          import subprocess, urllib.request, gzip, time, statistics
+          from collections import Counter
+          def download(item):
+              name,url,n=item
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=25) as fh:
+                          data=fh.read()
+                      assert len(data)==n,(url,n,len(data))
+                      if url.endswith(".gz"): data=gzip.decompress(data)
+                      Path("corpus",name+".cif").write_bytes(data)
+                      return
+                  except OSError:
+                      if i==2: raise
+                      time.sleep(1+i)
+          with ThreadPoolExecutor(4) as pool: list(pool.map(download,samples))
+          def check(p):
+              a,b,c=[subprocess.run(["./"+name,str(p),"dump","1"],capture_output=True,timeout=60) for name in ("before","after","diagnostic")]
+              assert a.returncode==b.returncode==c.returncode and a.returncode in (0,3),(p,a.returncode,b.returncode,c.returncode,a.stderr[:190])
+              assert a.stdout==b.stdout==c.stdout and a.stderr==b.stderr,p
+              assert b"bypassed an existing" not in c.stderr,p
+              count=[l for l in c.stderr.splitlines() if l.startswith(b"COUNTS ")]
+              if not count:
+                  assert a.stdout.count(b"\nA ")==0 and a.stderr==c.stderr,p
+                  print("NONSTRUCTURE",p,a.returncode,a.stderr[:80])
+                  return None
+              assert a.returncode==0 and len(count)==1,p
+              atoms,parses,lookups,skipped,scanned,avoided,longest,matched,interior=map(int,count[0].split()[1:])
+              assert atoms==a.stdout.count(b"\nA ") and 0<skipped<=lookups<=parses<=atoms
+              assert 0<=matched<=lookups-skipped and 0<=avoided<=scanned
+              models=sum(l.startswith(b"M ") for l in a.stdout.splitlines())
+              print('CHECK',p.stem,atoms,models,matched,interior,scanned,avoided)
+              return a.stdout,(atoms,models,matched,interior,scanned,avoided)
+          def reorder(p,atoms):
+              lines=p.read_bytes().splitlines(keepends=True)
+              ix=[i for i,l in enumerate(lines) if l.strip().startswith(b'_atom_site.')]
+              if not ix or ix[-1]-ix[0]+1!=len(ix):return
+              tags=[lines[i].split()[0].split(b'.',1)[1] for i in ix]
+              first=ix[-1]+1
+              raw=lines[first:first+atoms]
+              rows=[l.split() for l in raw]
+              if len(rows)!=atoms or not all(len(l)==len(tags) for l in rows):return
+              if not {b'auth_seq_id',b'auth_asym_id',b'label_comp_id'}<=set(tags):return
+              group=[tags.index(t)for t in (b'pdbx_PDB_model_num',b'auth_asym_id') if t in tags]
+              keys=[tags.index(t)for t in (b'auth_seq_id',b'pdbx_PDB_ins_code',b'label_comp_id') if t in tags]
+              order=[]
+              for _,items in groupby(range(atoms),lambda i:tuple(rows[i][j]for j in group)):
+                  seen=set()
+                  rest=[]
+                  for i in items:
+                      key=tuple(rows[i][j]for j in keys)
+                      if key in seen:rest.append(i)
+                      else:
+                          order.append(i)
+                          seen.add(key)
+                  order.extend(rest)
+              if order==list(range(atoms)):return
+              assert sorted(order)==list(range(atoms))
+              q=p.with_name("interleaved_"+p.name)
+              lines[first:first+atoms]=[raw[i] for i in order]
+              q.write_bytes(b"".join(lines))
+              return q
+          totals={'original':[], 'interleaved':[]}
+          observed=[]
+          timed=[]
+          for name,url,n in samples:
+              p=Path('corpus',name+'.cif')
+              result=check(p)
+              if result is None:continue
+              reference,stats=result
+              totals['original'].append(stats)
+              if stats[2]:
+                  observed.append(name)
+                  timed.append(p)
+                  continue
+              if stats[0]>65000:continue
+              q=reorder(p,stats[0])
+              if not q:continue
+              out,added=check(q)
+              assert out==reference,(name,'group or atom fields differ after reordering')
+              assert added[2]>0,(name,added)
+              totals['interleaved'].append(added)
+              if name.lower().endswith(('_1crn','_1ehz','_4hhb','_1lvz','_1fin','_1ffk','_1a4w','_1cbs_updated')):timed.extend([p,q])
+          print('REVISITS_IN_ORIGINALS',observed)
+          for k,v in totals.items():
+              print("TOTAL",k,len(v),"multiple models",sum(e[1]>1 for e in v),"atoms models revisits interior comparisons avoided",*[sum(z)for z in zip(*v)])
+          assert len(totals['original'])>=32 and len(totals['interleaved'])>=8
+          print('CPU',next(l.strip()for l in open('/proc/cpuinfo') if 'model name' in l))
+          for p in timed:
+              for mode in ('file','build'):
+                  reps=max(1,min(50,2000000//p.stat().st_size))
+                  times=[[],[]]
+                  for i in range(9):
+                      for j in (i%2,1-i%2):
+                          t=float(subprocess.check_output(['./'+('before','after')[j],str(p),mode,str(reps)]))
+                          if i>0:times[j].append(t)
+                  a,b=map(statistics.median,times)
+                  print('PAIR',mode,p.stem,reps,round(a,4),round(b,4),round(100*(1-b/a),2),sum(x>y for x,y in zip(*times)))
+
+          PY
