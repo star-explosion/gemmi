@@ -1,0 +1,136 @@
+name: Isolate the two mmCIF changes in the Python API
+on:
+  push:
+    branches: ['verify/python-mmcif-split-1d691fd']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 29
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build the Python extension for each exact reader revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1d691fd491f89e07d8a04716facfabbc0358e638
+          test "$(git rev-parse HEAD^)" = e62278ab3d06c44d461e5c2623564c3ab1fabebf
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          python -m pip install 'nanobind>=2.4,<4'
+          python -V
+          g++ --version
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip show nanobind
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DBUILD_SHARED_LIBS=OFF -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_COMPILER=g++
+          for target in master adjacent both; do
+            case "$target" in
+              master) rev=HEAD^^ ;;
+              adjacent) rev=HEAD^ ;;
+              both) rev=HEAD ;;
+            esac
+            git show "$rev:src/mmcif.cpp" > src/mmcif.cpp
+            git diff --exit-code "$rev" -- src include python
+            cmake --build build --target gemmi_py --parallel 3
+            cp -r build/py "$target"
+            PYTHONPATH="$PWD/$target" python -c "import gemmi;print(gemmi.__file__,gemmi.__version__)"
+          done
+          git diff --exit-code HEAD -- src include python tests
+          if cmp -s master/gemmi/gemmi_ext*.so adjacent/gemmi/gemmi_ext*.so; then exit 1; fi
+          if cmp -s adjacent/gemmi/gemmi_ext*.so both/gemmi/gemmi_ext*.so; then exit 1; fi
+      - name: Prepare two archived NGL fixtures and shuffled controls
+        run: |
+          set -euo pipefail
+          for name in 4UJD 3j3y; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name.cif.gz" -o "$name.cif.gz"
+            gzip -dk "$name.cif.gz"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" -eq 5277895
+          test "$(wc -c < 3j3y.cif.gz)" -eq 45286939
+          python - <<'PY'
+          import random
+          for n in [500,6000]:
+              for order in ['ascending','shuffled','revisit']:
+                  ids=list(range(1,n+1))
+                  if order=='shuffled':random.Random(165).shuffle(ids)
+                  rows=[(i,'CA')for i in ids]
+                  if order=='revisit':rows.extend((i,'N') for i in ids)
+                  with open(order+str(n)+'.cif','w') as f:
+                      print('data_synthetic\nloop_',file=f)
+                      for key in 'id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id auth_seq_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z'.split():
+                          print('_atom_site.'+key,file=f)
+                      for k,(i,a) in enumerate(rows,1):print(k,a[0],a,'. ALA A',i,i,'? 0 0 0',file=f)
+          PY
+      - name: Time read_structure and make_structure_from_block separately
+        run: |
+          set -euo pipefail
+          cat > measure.py <<'PY'
+          import sys,time,gemmi,json,statistics
+          from pathlib import Path
+          version,path,mode,samples=sys.argv[1:]
+          assert Path(gemmi.__file__).resolve().is_relative_to(Path(version).resolve())
+          if mode=="block":
+              doc=gemmi.cif.read(path)
+              block=doc.sole_block()
+          timings=[]
+          for i in range(int(samples)):
+              if mode=="block":
+                  start=time.perf_counter_ns()
+                  structure=gemmi.make_structure_from_block(block)
+              else:
+                  start=time.perf_counter_ns()
+                  structure=gemmi.read_structure(path)
+              timings.append((time.perf_counter_ns()-start)/1e6)
+              if i==0:
+                  n=sum(m.count_atom_sites()for m in structure)
+                  assert n>0
+                  if path.startswith("3j3y"):assert n==2116800,n
+                  if path.startswith(("ascending","shuffled","revisit")):
+                      expected=6000 if "6000" in path else 500
+                      assert n==expected*(2 if path.startswith("revisit")else 1)
+                      assert len(structure[0][0])==expected
+                      if path.startswith("revisit"):assert all(len(r)==2 for r in structure[0][0])
+              if mode=="export":
+                  structure.make_mmcif_document().write_file(version+".export")
+              del structure
+          print(json.dumps([n,statistics.mean(timings)]))
+          PY
+          python -u - <<'PY'
+          import os,sys,subprocess as sp,itertools,json,statistics as stats
+          versions=['master','adjacent','both']
+          def run(v,path,mode,n):
+              env=dict(os.environ,PYTHONPATH=os.path.abspath(v))
+              return json.loads(sp.check_output([sys.executable,'measure.py',v,path,mode,str(n)],env=env,text=True))
+          names=['tests/5i55.cif','tests/1pfe.cif.gz']+[k+str(n)+'.cif' for n in (500,6000) for k in ('ascending','shuffled','revisit')]+['4UJD.cif','4UJD.cif.gz','3j3y.cif','3j3y.cif.gz']
+          for path in names:
+              for v in versions:
+                  count,_=run(v,path,"export",1)
+                  if v!='master':sp.run(['cmp','master.export',v+'.export'],check=True)
+              print('MATCH',path,count,os.stat('master.export').st_size)
+              loops=1 if path[0].isdigit() else 3 if '6000' in path else 12
+              for mode in ['file','block']:
+                  if mode=='block' and path.endswith('.gz') and path[0].isdigit():continue
+                  trials=[]
+                  for i,order in enumerate([versions]+list(itertools.permutations(versions))):
+                      times={}
+                      for v in order:
+                          n,ms=run(v,path,mode,loops)
+                          assert count==n
+                          times[v]=ms
+                      if i:trials.append(times)
+                  med=[stats.median(t[k]for t in trials) for k in versions]
+                  a,b,c=med
+                  print('RESULT',path,mode,'mean of',loops,'then median ms',[round(m,4)for m in med],'saved % vs master/adjacent',[round(100*(1-c/m),3)for m in (a,b)],'wins',[sum(t["both"]<t[k]for t in trials)for k in versions[:2]])
+                  print("TIMES",path,mode,[[round(t[k],4)for k in versions]for t in trials])
+          PY
