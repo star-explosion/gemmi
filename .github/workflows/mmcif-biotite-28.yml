@@ -1,0 +1,279 @@
+name: Compare mmCIF residue assignment and read times across 28 Biotite structures
+on:
+  push:
+    branches: ['verify/mmcif-biotite-28-1d691fd']
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Prepare the pinned mmCIF inputs and native driver
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1d691fd491f89e07d8a04716facfabbc0358e638
+          test "$(git rev-parse HEAD^)" = e62278ab3d06c44d461e5c2623564c3ab1fabebf
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          mkdir corpus
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1bna.cif -o corpus/1bna.cif
+          test "$(wc -c < corpus/1bna.cif)" = 91289
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1gid.cif -o corpus/1gid.cif
+          test "$(wc -c < corpus/1gid.cif)" = 337304
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1nkw.cif -o corpus/1nkw.cif
+          test "$(wc -c < corpus/1nkw.cif)" = 256003
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1qxb.cif -o corpus/1qxb.cif
+          test "$(wc -c < corpus/1qxb.cif)" = 104541
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1xnr.cif -o corpus/1xnr.cif
+          test "$(wc -c < corpus/1xnr.cif)" = 3419603
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1aki.cif -o corpus/1aki.cif
+          test "$(wc -c < corpus/1aki.cif)" = 156047
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1crr.cif -o corpus/1crr.cif
+          test "$(wc -c < corpus/1crr.cif)" = 5105706
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1dix.cif -o corpus/1dix.cif
+          test "$(wc -c < corpus/1dix.cif)" = 223336
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1f2n.cif -o corpus/1f2n.cif
+          test "$(wc -c < corpus/1f2n.cif)" = 559322
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1gya.cif -o corpus/1gya.cif
+          test "$(wc -c < corpus/1gya.cif)" = 3346978
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1igy.cif -o corpus/1igy.cif
+          test "$(wc -c < corpus/1igy.cif)" = 1347814
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1k6p.cif -o corpus/1k6p.cif
+          test "$(wc -c < corpus/1k6p.cif)" = 225655
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1l2y.cif -o corpus/1l2y.cif
+          test "$(wc -c < corpus/1l2y.cif)" = 1027604
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1ncb.cif -o corpus/1ncb.cif
+          test "$(wc -c < corpus/1ncb.cif)" = 724052
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1o1z.cif -o corpus/1o1z.cif
+          test "$(wc -c < corpus/1o1z.cif)" = 302967
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2axd.cif -o corpus/2axd.cif
+          test "$(wc -c < corpus/2axd.cif)" = 1395150
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2d0f.cif -o corpus/2d0f.cif
+          test "$(wc -c < corpus/2d0f.cif)" = 629132
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3o5r.cif -o corpus/3o5r.cif
+          test "$(wc -c < corpus/3o5r.cif)" = 336809
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3wip.cif -o corpus/3wip.cif
+          test "$(wc -c < corpus/3wip.cif)" = 1791013
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4gxy.cif -o corpus/4gxy.cif
+          test "$(wc -c < corpus/4gxy.cif)" = 450432
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4i39.cif -o corpus/4i39.cif
+          test "$(wc -c < corpus/4i39.cif)" = 246997
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4p5j.cif -o corpus/4p5j.cif
+          test "$(wc -c < corpus/4p5j.cif)" = 286203
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4zxb.cif -o corpus/4zxb.cif
+          test "$(wc -c < corpus/4zxb.cif)" = 2539573
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5eil.cif -o corpus/5eil.cif
+          test "$(wc -c < corpus/5eil.cif)" = 1080827
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5h73.cif -o corpus/5h73.cif
+          test "$(wc -c < corpus/5h73.cif)" = 393375
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5ugo.cif -o corpus/5ugo.cif
+          test "$(wc -c < corpus/5ugo.cif)" = 483455
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5zng.cif -o corpus/5zng.cif
+          test "$(wc -c < corpus/5zng.cif)" = 280105
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/7gsa.cif -o corpus/7gsa.cif
+          test "$(wc -c < corpus/7gsa.cif)" = 559053
+          g++ --version
+          grep -m1 'model name' /proc/cpuinfo
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <algorithm>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          using namespace gemmi;
+          int main(int argc, char** argv) {
+            if (argc == 31 && std::string(argv[1]) == "batch") {
+              using Clock=std::chrono::steady_clock;
+              std::string mode=argv[2];
+              size_t guard=0;
+              for(int index=3;index<argc;++index) {
+                std::string name=argv[index];
+                cif::Document doc;
+                if (mode=="block") doc=read_cif_gz(name);
+                double elapsed=0;
+                for (int i=0;i<3;++i) {
+                  auto start=Clock::now();
+                  auto st=mode=="block" ? make_structure_from_block(doc.blocks.at(0)) : make_structure(read_cif_gz(name));
+                  auto end=Clock::now();
+                  guard+=st.models.at(0).chains.at(0).residues.size();
+                  elapsed+=std::chrono::duration<double,std::milli>(end-start).count();
+                }
+                std::cout << name << " " << std::setprecision(14) << elapsed/3 << "\n";
+              }
+              return guard==0;
+            }
+            if (argc != 4) return 1;
+            std::string path=argv[1], mode=argv[2];
+            int repeat=std::stoi(argv[3]);
+            if (mode == "dump") {
+              Structure st=make_structure(read_cif_gz(path));
+              size_t chains=0, longest=0, residues=0, atoms=0;
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  ++chains;
+                  longest=std::max(longest,c.residues.size());
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    ++residues;
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag) << '\n';
+                    for (const auto& a : r.atoms) {
+                      ++atoms;
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso
+                                << ' ' << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                    }
+                  }
+                }
+              }
+              std::cerr << "SHAPE " << st.models.size() << " " << chains << " " << residues << " " << atoms << " " << longest << '\n';
+              return atoms == 0;
+            }
+            using Clock=std::chrono::steady_clock;
+            cif::Document doc;
+            if (mode == "block") doc=read_cif_gz(path);
+            size_t guard=0;
+            for (int i=0;i<repeat;++i) {
+              auto start=Clock::now();
+              auto st=mode=="block" ? make_structure_from_block(doc.blocks.at(0)) : make_structure(read_cif_gz(path));
+              auto stop=Clock::now();
+              guard+=st.models.at(0).chains.at(0).residues.size();
+              std::cout << std::chrono::duration<double,std::milli>(stop-start).count() << "\n";
+            }
+            return guard==0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+      - name: Build three uninstrumented readers with the same compiler and flags
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          for target in master adjacent both; do
+            case "$target" in
+              master) rev=HEAD^^ ;;
+              adjacent) rev=HEAD^ ;;
+              both) rev=HEAD ;;
+            esac
+            git show "$rev:src/mmcif.cpp" > src/mmcif.cpp
+            git diff --exit-code "$rev" -- src include
+            cmake --build build --target lookup --parallel 4
+            cp build/lookup "$target"
+          done
+          if cmp -s master adjacent || cmp -s adjacent both; then exit 1; fi
+      - name: Separately verify every skipped search and count examined residue IDs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("src/mmcif.cpp")
+          s=p.read_text()
+          def replace_once(s,part,text):
+              assert s.count(part)==1,part
+              return s.replace(part,text)
+          s=replace_once(s,'int min_seq_num = 0, max_seq_num = 0;',"""int min_seq_num = 0, max_seq_num = 0;
+                  size_t decodes=0, lookups=0, skipped=0, repeats=0, comparisons=0, saved=0, atoms=0;""")
+          s=replace_once(s,'const std::string& asym = asym_id.get(gap);','++atoms; const std::string& asym = asym_id.get(gap);')
+          s=replace_once(s,'prev_ins = ins;', '++decodes; prev_ins = ins;')
+          s=replace_once(s,'const int num = *rid.seqid.num;',"""const int num = *rid.seqid.num;
+                              ++lookups;
+                              auto* earlier = chain->find_residue(rid);
+                              size_t n = earlier ? size_t(earlier - chain->residues.data()) + 1 : chain->residues.size();
+                              comparisons += n;
+                              if (earlier) ++repeats;""")
+          s=replace_once(s,'min_seq_num = resi ? std::min(min_seq_num, num) : num;',"""if (earlier) throw std::runtime_error("incorrect range shortcut");
+                                  ++skipped;
+                                  saved += n;
+                                  min_seq_num = resi ? std::min(min_seq_num, num) : num;""")
+          k=s.index('        for (auto row : atom_table)',s.index('size_t decodes=0'))
+          i=s.index('\n        }',k)
+          assert 'resi->atoms' in s[k:i]
+          i+=len('\n        }')
+          s=s[:i]+r'''
+                  std::cerr << "PROBE " << atoms << " " << decodes << " " << lookups << " " << skipped
+                            << " " << repeats << " " << comparisons << " " << saved << '\n';''' + s[i:]
+          p.write_text('#include <iostream>\n'+s)
+          PY
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup probe
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src include tests
+      - name: Check all residue assignments and skipped searches across the 28 structures
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import subprocess as sp, pathlib
+          sizes=[]
+          for path in sorted(pathlib.Path('corpus').glob('*.cif')):
+              for version in ('master','adjacent','both','probe'):
+                  p=sp.run(['./'+version,str(path),'dump','1'],capture_output=True,check=True)
+                  if version=='master':
+                      expected=p.stdout
+                      assert expected and b'\nA ' in expected
+                  assert p.stdout==expected,(path,version)
+              lines=p.stderr.decode().splitlines()
+              m,c,res,atoms,longest=map(int,next(s for s in lines if s.startswith('SHAPE ')).split()[1:])
+              n,decodes,lookups,skip,revisits,comp,saved=map(int,next(s for s in lines if s.startswith('PROBE ')).split()[1:])
+              assert n==atoms and lookups==res+revisits and skip<=res and saved<=comp
+              print('PROFILE',path.stem,'models chains residues atoms maxchain decodes skips revisits comparisons remaining',m,c,res,atoms,longest,decodes,skip,revisits,comp,comp-saved)
+              sizes.append((m,c,res,atoms,decodes,skip,revisits,comp,comp-saved))
+          assert len(sizes)==28
+          print('MATCH',len(sizes),'models chains residues atoms decodes skips revisits comparisons remaining',*[sum(x) for x in zip(*sizes)])
+          PY
+      - name: Compare all three builds in balanced order on plain and compressed files
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import itertools, statistics, subprocess, gzip, random
+          files=sorted(Path('corpus').glob('*.cif'))
+          assert len(files)==28
+          for f in files:
+              gz=f.with_suffix('.cif.gz')
+              with gzip.GzipFile(filename=str(gz),mode='wb',compresslevel=6,mtime=0)as out: out.write(f.read_bytes())
+              assert gzip.decompress(gz.read_bytes())==f.read_bytes()
+              ref=subprocess.check_output(['./master',str(f),'dump','1'],stderr=subprocess.DEVNULL)
+              for v in ('master','adjacent','both'):
+                  assert subprocess.check_output(['./'+v,str(gz),'dump','1'],stderr=subprocess.DEVNULL)==ref
+          print('CHECK 28 gzip outputs x 3 builds match uncompressed reference')
+          seq=['master','adjacent','both']
+          rnd=random.Random(154)
+          for mode in ['block','file','gzip']:
+              orders=list(itertools.permutations(seq))*2
+              rnd.shuffle(orders)
+              rounds=[]
+              for i,order in enumerate([seq]+orders):
+                  rnd.shuffle(files)
+                  names=[str(f)+('.gz' if mode=='gzip' else '') for f in files]
+                  samples={}
+                  for v in order:
+                      s=subprocess.check_output(['./'+v,'batch',mode,*names],text=True).splitlines()
+                      assert len(s)==28
+                      samples[v]={line.split()[0]:float(line.split()[1]) for line in s}
+                      assert list(samples[v])==names
+                  if i:rounds.append([samples[v]for v in seq])
+              totals=[[sum(v.values())for v in row]for row in rounds]
+              print('TIMES',mode,totals)
+              med=[statistics.median(t)for t in zip(*totals)]
+              print('MEDIAN',mode,*med)
+              for i,j in ((0,1),(1,2),(0,2)):
+                  perc=[]
+                  for name in sorted(names):
+                      a,b=[statistics.median(row[k][name]for row in rounds)for k in (i,j)]
+                      perc.append((100*(1-b/a),name))
+                  print('RESULT',mode,seq[i],seq[j],'batch_saved_pct',round(100*(1-med[j]/med[i]),3),'wins',sum(row[j]<row[i]for row in totals),'of 12','per-file median pct',round(statistics.median(x for x,f in perc),3),'faster',sum(x>0 for x,f in perc),'of 28','min',min(perc),'max',max(perc))
+          PY
+          git diff --exit-code HEAD -- src include tests
