@@ -1,0 +1,128 @@
+name: Reproduce mmCIF reader timings using repository fixtures and installed wheels
+on:
+  push:
+    branches: ['verify/repro-mmcif-commands-aa4f44e']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 44
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and install both revisions with the same toolchain
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = aa4f44eb140f5c9561988c4ae853066407e63e30
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git rev-parse HEAD HEAD^ HEAD^^
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          g++ --version
+          python -m pip install scikit-build-core 'nanobind>=2.4,<4' typing-extensions numpy
+          python -m pip freeze | grep -Ei '^nanobind|^scikit.build|^numpy'
+          git worktree add --detach ../source HEAD^^
+          for label in base candidate; do
+            if [ "$label" = base ]; then rev=$(git rev-parse HEAD^^); else rev=$(git rev-parse HEAD); fi
+            git -C ../source switch --detach "$rev"
+            test "$(git -C ../source rev-parse HEAD)" = "$rev"
+            git -C ../source diff --exit-code
+            echo "BUILD $label $rev"
+            python -m pip wheel --no-deps --no-build-isolation --no-cache-dir -Cbuild-dir="$PWD/compiled" -w "wheels/$label" ../source
+            python -m pip install --no-deps --no-index --target="$label" wheels/"$label"/gemmi-*.whl
+            PYTHONPATH="$PWD/$label" python -c "from pathlib import Path; import gemmi; print('MODULE', gemmi.__file__,gemmi.__version__); assert Path(gemmi.__file__).resolve().is_relative_to(Path('$label').resolve())"
+            git -C ../source diff --exit-code -- src include python tests
+          done
+          if cmp -s base/gemmi/gemmi_ext*.so candidate/gemmi/gemmi_ext*.so; then exit 1; fi
+      - name: Verify that repeated calls preserve the input and match the baseline
+        run: |
+          set -euo pipefail
+          cat > examples_check.py <<'PY'
+          from pathlib import Path
+          import gemmi
+          import json
+          import sys
+          version = sys.argv[1]
+          assert Path(gemmi.__file__).resolve().is_relative_to(Path(version).resolve())
+          for filename in ['tests/5i55.cif','tests/1pfe.cif.gz','tests/5cvz_final.pdb','tests/1orc.pdb']:
+              source = gemmi.read_structure(filename)
+              atoms = sum(model.count_atom_sites() for model in source)
+              assert atoms > 0
+              pdb = filename.endswith('.pdb')
+              doc = source.make_mmcif_document() if pdb else gemmi.cif.read(filename)
+              block = doc.sole_block()
+              text = doc.as_string()
+              def describe(st):
+                  return [[m.num, c.name, r.name, str(r.seqid), r.subchain, r.label_seq, a.name, a.serial, a.altloc, a.pos.x, a.pos.y, a.pos.z] for m in st for c in m for r in c for a in r]
+              first = gemmi.make_structure_from_block(block)
+              expected = json.dumps(describe(first))
+              assert sum(m.count_atom_sites() for m in first)==atoms
+              export = first.make_mmcif_document().as_string()
+              for _ in range(4):
+                  other = gemmi.make_structure_from_block(block)
+                  assert doc.as_string() == text
+                  assert json.dumps(describe(other)) == expected
+                  assert other.make_mmcif_document().as_string()==export
+              record = json.dumps([text,expected,export,describe(source),source.make_mmcif_document().as_string()])
+              out = Path(Path(filename).name+'.reference')
+              if version=='base':
+                  out.write_text(record)
+              else:
+                  assert out.read_text()==record
+                  print('MATCH',filename,'atoms',atoms,'repeated block calls',5,'bytes compared',len(record.encode()))
+          PY
+          for tag in base candidate; do
+            PYTHONPATH="$PWD/$tag" python examples_check.py "$tag"
+          done
+      - name: Print and execute the timeit commands and compare balanced batches
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os, subprocess, sys, shlex, statistics
+          from pathlib import Path
+          cases=[]
+          for name in ['tests/5i55.cif','tests/1pfe.cif.gz','tests/5cvz_final.pdb','tests/1orc.pdb']:
+              if name.endswith('.pdb'):
+                  load=f"gemmi.read_structure('{name}').make_mmcif_document()"
+              else:
+                  cases.append((name,'file','import gemmi',f"gemmi.read_structure('{name}')"))
+                  load=f"gemmi.cif.read('{name}')"
+              setup=f"import gemmi; d={load}; b=d.sole_block()"
+              cases.append((name,'block',setup,'gemmi.make_structure_from_block(b)'))
+          tags=['base','candidate']
+          def run(tag, command):
+              environment=dict(os.environ, PYTHONPATH=str(Path(tag).resolve()))
+              return subprocess.check_output([sys.executable,*command],env=environment,text=True).strip()
+          for filename,mode,setup,statement in cases:
+              command=['-m','timeit','-n','250','-r','7','-s',setup,statement]
+              print('COMMAND',filename,mode,'python',shlex.join(command))
+              for tag in tags:
+                  print('DIRECT',filename,mode,tag,run(tag,command))
+              snippet=f'import timeit; print(timeit.timeit({statement!r},setup={setup!r},number=250)*1e6/250)'
+              times={tag:[] for tag in tags}
+              for i in range(-2,12):
+                  for tag in (tags if i%2==0 else tags[::-1]):
+                      elapsed=float(run(tag,['-c',snippet]))
+                      if i>=0:
+                          times[tag].append(elapsed)
+              a,b=times.values()
+              assert len(a)==len(b)==12
+              savings=[100*(1-y/x) for x,y in zip(a,b)]
+              print('BATCHES',filename,mode,'us',a,b)
+              print('RESULT',filename,mode,'us',statistics.median(a),statistics.median(b),'median paired savings %',round(statistics.median(savings),3),'wins',sum(x>y for x,y in zip(a,b)),'of',len(a))
+          PY
+          git diff --exit-code HEAD -- src include python tests
