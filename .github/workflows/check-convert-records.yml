@@ -1,0 +1,117 @@
+name: Check mmCIF residue reuse with Memcheck and real PDB conversions
+on:
+  push:
+    branches: ['verify/mmcif-convert-valgrind-aa4f44e']
+permissions:
+  contents: read
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check both reader revisions and test changes
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = aa4f44eb140f5c9561988c4ae853066407e63e30
+          test "$(git rev-parse HEAD^)" = e62278ab3d06c44d461e5c2623564c3ab1fabebf
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          g++ --version
+          grep -m1 'model name' /proc/cpuinfo
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_CXX_STANDARD=14
+          grep 'CMAKE_CXX_FLAGS_RELEASE:' build/CMakeCache.txt
+      - name: Build the command with and without both reader changes
+        run: |
+          set -euo pipefail
+          git show HEAD^^:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD^^ -- src include prog
+          cmake --build build --parallel 4 --target gemmi-convert
+          cp build/gemmi-convert ./upstream
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src tests include prog
+          cmake --build build --parallel 4 --target cpptest gemmi-convert
+          cp build/gemmi-convert ./candidate
+          ! cmp -s upstream candidate
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Get two NGL fixtures and preserve their compressed and uncompressed forms
+        run: |
+          set -euo pipefail
+          for name in 4UJD.cif.gz 4V60.cif.gz; do
+            curl -fsSL --retry 3 --max-time 90 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          gzip -dk 4UJD.cif.gz 4V60.cif.gz
+      - name: Compare complete conversions including startup and file output
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import subprocess as sp, time
+          import re
+          cases=[('tests/1pfe.cif.gz',None),('tests/5i55.cif',None)]
+          for code,n in [('4UJD',223911),('4V60',241956)]:
+              for ext in ('.cif','.cif.gz'):
+                  cases.append((code+ext,n))
+          def convert(name,fixture):
+              dst=Path('converted.pdb')
+              dst.unlink(missing_ok=True)
+              cmd=['./'+name,fixture,str(dst)]
+              start=time.perf_counter_ns()
+              result=sp.run(cmd,stdout=sp.PIPE,stderr=sp.PIPE)
+              elapsed=(time.perf_counter_ns()-start)/1e6
+              if result.returncode:print('ERROR',cmd,result.returncode,result.stderr[:500])
+              assert result.returncode==0 and dst.exists()
+              return (dst.read_bytes(),result.stdout,result.stderr),elapsed
+          files=0
+          for fixture,expected in cases:
+              names=['upstream','candidate']
+              samples={name:[] for name in names}
+              reference=None
+              for i in range(-1,10):
+                  for name in (names if i%2==0 else names[::-1]):
+                      result,ms=convert(name,fixture)
+                      if reference is None:
+                          reference=result
+                          n=sum(1 for _ in re.finditer(br'^(?:ATOM  |HETATM)',result[0],re.M))
+                          print('DATA',fixture,n,'atoms',len(result[0]),'bytes','stderr',result[2][:150])
+                          assert n>0 and (expected is None or n==expected)
+                      assert result==reference,(name,fixture,i)
+                      files+=1
+                      if i>=0:samples[name].append(ms)
+              a,b=samples.values()
+              saved=[100*(1-y/x) for x,y in zip(a,b)]
+              print('RESULT',fixture,'median ms',round(median(a),4),round(median(b),4),'paired saved %',round(median(saved),3),'wins',sum(s>0 for s in saved),'of',len(saved))
+              print('RAW',fixture,samples)
+          assert files==132
+          print('PASS',files,'PDB files and stdout and stderr match per input; exit status zero')
+          PY
+      - name: Run the candidate C++ tests and small conversions under Valgrind
+        if: always() && hashFiles('build/cpptest') != ''
+        run: |
+          set -euo pipefail
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          if ! test -s "$list"; then list=/etc/apt/sources.list; fi
+          args=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=3)
+          if ! command -v valgrind >/dev/null; then
+            sudo apt-get "${args[@]}" update -qq
+            sudo apt-get "${args[@]}" install -y --no-install-recommends valgrind
+          fi
+          valgrind --version
+          vg=(valgrind --error-exitcode=97 --leak-check=full --errors-for-leak-kinds=definite,indirect --show-leak-kinds=definite,indirect)
+          (cd build && "${vg[@]}" ./cpptest --no-colors=true)
+          for f in tests/1pfe.cif.gz tests/5i55.cif; do
+            ./upstream "$f" reference.pdb
+            "${vg[@]}" ./candidate "$f" inspected.pdb
+            cmp reference.pdb inspected.pdb
+          done
+          git diff --exit-code HEAD -- src tests include prog
+          echo 'PASS Memcheck cpptest, compressed and plain PDB conversions'
