@@ -1,0 +1,187 @@
+name: Compare mmCIF residue geometry and contact output
+on:
+  push:
+    branches: ['verify/mmcif-geometry-aa4f44e']
+permissions:
+  contents: read
+jobs:
+  geometry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify both commits and prepare fixed inputs
+        run: |
+          set -euo pipefail
+          git log -3 --format='%H %s'
+          test "$(git rev-parse HEAD)" = aa4f44eb140f5c9561988c4ae853066407e63e30
+          test "$(git rev-parse HEAD^)" = e62278ab3d06c44d461e5c2623564c3ab1fabebf
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          for f in 4UJD.cif.gz 4V60.cif.gz 3SN6.cif; do
+            curl -fsSL --retry 3 --max-time 90 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$f" -o "$f"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          test "$(wc -c < 3SN6.cif)" = 2187159
+          for f in base_pairs/1bna.cif pdb/1aki.cif pdb/1l2y.cif pdb/1f2n.cif; do
+            curl -fsSL --retry 3 --max-time 90 "https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/$f" -o "$(basename "$f")"
+          done
+          test "$(wc -c < 1bna.cif)" = 91289
+          test "$(wc -c < 1aki.cif)" = 156047
+          test "$(wc -c < 1f2n.cif)" = 559322
+          test "$(wc -c < 1l2y.cif)" = 1027604
+      - name: Build the contact tool and a chain-aware geometry check on each version
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo
+          g++ --version
+          cat > geometry.cpp <<'CPP'
+          #include <gemmi/mmread_gz.hpp>
+          #include <gemmi/calculate.hpp>
+          #include <gemmi/polyheur.hpp>
+          #include <cmath>
+          #include <iostream>
+          #include <limits>
+
+          int main(int argc, char** argv) {
+            using namespace gemmi;
+            if (argc != 2)
+              return 1;
+            Structure st = read_structure_gz(argv[1]);
+            setup_entities(st);
+            int chains = 0, residues = 0, missing_prev = 0, missing_next = 0;
+            int phi = 0, psi = 0, omega = 0, insertion = 0, alt = 0;
+            std::cout << std::hexfloat;
+            for (const Model& model : st.models) {
+              std::cout << "model " << model.num << '\n';
+              for (const Chain& chain : model.chains) {
+                ++chains;
+                std::cout << "chain " << chain.name << '\n';
+                for (const Residue& res : chain.residues) {
+                  ++residues;
+                  insertion += res.seqid.icode != ' ';
+                  for (const Atom& atom : res.atoms)
+                    alt += atom.altloc != '\0';
+                  const Residue* prev = chain.previous_residue(res);
+                  const Residue* next = chain.next_residue(res);
+                  missing_prev += !prev;
+                  missing_next += !next;
+                  if (prev && !are_connected(*prev, res, PolymerType::PeptideL))
+                    prev = nullptr;
+                  if (next && !are_connected(res, *next, PolymerType::PeptideL))
+                    next = nullptr;
+                  const auto pp = calculate_phi_psi(prev, res, next);
+                  const double w = next ? calculate_omega(res, *next) :
+                                          std::numeric_limits<double>::quiet_NaN();
+                  if ((!prev && !std::isnan(pp[0])) ||
+                      (!next && (!std::isnan(pp[1]) || !std::isnan(w))))
+                    return 2;
+                  phi += std::isfinite(pp[0]);
+                  psi += std::isfinite(pp[1]);
+                  omega += std::isfinite(w);
+                  std::cout << res.seqid.str() << ' ' << res.name << ' ' << res.subchain
+                            << ' ' << res.atoms.size() << ' '
+                            << (prev ? prev->seqid.str() : ".") << ' '
+                            << (next ? next->seqid.str() : ".") << ' '
+                            << pp[0] << ' ' << pp[1] << ' ' << w << '\n';
+                }
+              }
+            }
+            if (residues == 0 || missing_prev == 0 || missing_next == 0)
+              return 3;
+            std::cerr << st.models.size() << ' ' << chains << ' ' << residues << ' '
+                      << missing_prev << ' ' << missing_next << ' ' << phi << ' ' << psi
+                      << ' ' << omega << ' ' << insertion << ' ' << alt << '\n';
+          }
+          CPP
+          printf '\nadd_executable(geometry geometry.cpp)\ntarget_link_libraries(geometry PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          for target in master candidate; do
+            case "$target" in
+              master) rev=HEAD^^ ;;
+              candidate) rev=HEAD ;;
+            esac
+            git show "$rev:src/mmcif.cpp" > src/mmcif.cpp
+            git diff --exit-code "$rev" -- src include prog
+            cmake --build build --parallel 4 --target gemmi-contact geometry
+            mkdir "$target"
+            cp build/gemmi-contact build/geometry "$target/"
+            if test "$target" = master; then
+              cmake --build build --parallel 4 --target gemmi-convert
+              build/gemmi-convert tests/1orc.pdb 1orc.cif
+              test -s 1orc.cif
+            fi
+          done
+          git diff --exit-code HEAD -- src include tests prog
+      - name: Compare all models and first-model contacts at two exclusion levels
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics, subprocess as sp, time
+          inputs=['1orc.cif','tests/1pfe.cif.gz','tests/5i55.cif','3SN6.cif','1aki.cif','1bna.cif','1l2y.cif','1f2n.cif','4UJD.cif.gz','4V60.cif.gz']
+          def cmd(exe,opts):
+              return sp.run([exe,*opts],stdout=sp.PIPE,stderr=sp.PIPE,check=True,timeout=90)
+          versions=['master','candidate']
+          total=[0]*10
+          pairs=[0,0]
+          level2={}
+          changed=0
+          print("ANGLE fields: models chains residues no_prev no_next finite_phi finite_psi finite_omega inserted_residues atoms_with_altloc")
+          for f in inputs:
+              left,right=[cmd('./'+v+'/geometry',[f]) for v in versions]
+              assert left.stdout and left.stdout==right.stdout and left.stderr==right.stderr, f
+              info=list(map(int,left.stderr.decode().splitlines()[-1].split()))
+              assert len(info)==10 and info[2]>0
+              if f=='1l2y.cif':assert info[0]>1
+              if f=='1aki.cif':assert min(info[5:8])>0
+              if f=='1orc.cif':
+                  assert info[8]==5
+                  for rid in ('56A','56B','56C','56D','56E'):
+                      assert left.stdout.count(('\n'+rid+' ').encode())==1,(rid,info)
+              print('ANGLE',f,*info,'byte-identical')
+              total=[a+b for a,b in zip(total,info)]
+              counts=[]
+              for level in [1,2]:
+                  opts=['--nosym','--noh','--maxdist=4',f'--ignore={level}',f]
+                  left,right=[cmd('./'+v+'/gemmi-contact',opts) for v in versions]
+                  assert left.stdout and left.stdout==right.stdout and left.stderr==right.stderr,(f,level)
+                  rows=left.stdout.count(b'\n')
+                  assert rows>0
+                  if f=='1orc.cif' and level==1:
+                      for rid in ('56A','56B','56C','56D','56E'):
+                          assert rid.encode() in left.stdout, rid
+                      print('INSERTIONS five 56A-E in geometry and contact records')
+                  counts.append(rows)
+                  pairs[level-1]+=rows
+                  print('CONTACT',f,level,rows,len(left.stdout),'byte-identical')
+              assert counts[1]<=counts[0],(f,counts)
+              level2[f]=counts[1]
+              changed+=counts[1]<counts[0]
+              del left,right
+          assert changed>0 and all(x>0 for x in total[:8])
+          print('TOTAL angles',*total,'contact rows',*pairs,'changed pairs in',changed,'of',len(inputs))
+          for f in ['3SN6.cif','4UJD.cif.gz','4V60.cif.gz']:
+              timings=[[],[]]
+              opts=['--nosym','--noh','--maxdist=4','--ignore=2','--twice','--count',f]
+              for rep in range(-2,12):
+                  outputs=[]
+                  for i in ([0,1] if rep%2==0 else [1,0]):
+                      t=time.perf_counter_ns()
+                      p=cmd('./'+versions[i]+'/gemmi-contact',opts)
+                      ms=(time.perf_counter_ns()-t)/1e6
+                      if rep>=0:timings[i].append(ms)
+                      outputs.append((p.stdout,p.stderr))
+                  assert outputs[0]==outputs[1] and outputs[0][0]
+                  reported=float(outputs[0][0].split(b':')[-1])
+                  if rep==-2:print('COUNT',f,'printed',reported,'rows',level2[f])
+                  assert reported==float(format(level2[f],'.6g')),(f,reported,level2[f])
+              a,b=map(statistics.median,timings)
+              print('TIMES',f,*(list(map(lambda x: round(x,2),group)) for group in timings))
+              print('MEDIAN ms',f,round(a,3),round(b,3),'saved %',round(100*(1-b/a),3),'wins',sum(x>y for x,y in zip(*timings)))
+          PY
