@@ -1,0 +1,281 @@
+name: Compare compressed mmCIF round trips with three pending upstream changes
+on:
+  push:
+    branches: ['verify/mmcif-precision-merged-aa4f44e']
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRE: fecff98155392da0fdcd0f81b2852a072b8b7c06
+      POST: 3b3b530a7bc9f30c57df90f8b1713151c2f8f525
+      BASE: 90b4b65d8c098c686c6cefe2d126561f016dfded
+      TIP: aa4f44eb140f5c9561988c4ae853066407e63e30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check all orders and isolate test include overlaps
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/487/head:refs/check/487 refs/pull/519/head:refs/check/519 refs/pull/520/head:refs/check/520
+          python -u - <<'PY'
+          import itertools, os, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          base=os.environ['BASE']
+          revisions={'487':'8743862cd70712614a5f5a92565a2eaae629c040',
+                     '519':'ece9142d72e545fae3de3e0427220248ef33f9ea',
+                     '520':'330673c6c4900f1ffe46f43dd5c5cb6f3f09050d',
+                     'reader':os.environ['TIP']}
+          key='reader'
+          path='tests/cif.cpp'
+          def split(src):
+              header,sep,rest=src.partition('namespace cif = gemmi::cif;')
+              assert sep and '<<<<<<<' not in rest and '>>>>>>>' not in rest
+              assert all(not l.strip() or l.startswith(('#include ','<<<<<<<','=======','>>>>>>>')) for l in header.splitlines()),header
+              return [l for l in header.splitlines() if l.startswith('#include ')],sep+rest
+          for n in ('487','519','520'):
+              assert git('rev-parse','refs/check/'+n)==revisions[n]
+          for n,rev in revisions.items():
+              mergebase=git('merge-base',base,rev)
+              changed=git('diff','--name-only',mergebase,rev).splitlines()
+              assert all(p=='docs/mol.rst' or (n=='487' and p=='CMakeLists.txt') or (p.startswith(('src/','tests/','python/','include/gemmi/')) and p.endswith(('.cpp','.hpp','.py'))) for p in changed),changed
+              print('INPUT',n,rev,changed)
+          results={}
+          seen=set()
+          def combine(order):
+              current=base
+              for i,n in enumerate(order):
+                  group=frozenset(order[:i+1])
+                  rev=revisions[n]
+                  proc=sp.run(['git','merge-tree','--write-tree','--name-only',current,rev],capture_output=True,text=True)
+                  assert proc.returncode in (0,1),proc.stderr
+                  tree,*conflicts=proc.stdout.split('\n\n',1)[0].splitlines()
+                  if conflicts:
+                      print('CONTROL conflict',order[:i+1],conflicts)
+                      assert conflicts==[path] and {'519','520'}<=group and n in ('519','520')
+                      seen.add(n)
+                  # Only reconcile the include list. Never rewrite test bodies or production code.
+                  src=sp.check_output(['git','show',tree+':'+path],text=True)
+                  header,body=split(src)
+                  if {'519','520'}<=group or {'519',key}<=group:
+                      source519=sp.check_output(['git','show',revisions['519']+':'+path],text=True)
+                      pre=source519.split('namespace cif = gemmi::cif;')[0]
+                      if '520' in group:
+                          pre=pre.replace('#include <gemmi/json.hpp>', '#include <gemmi/cif.hpp>\n#include <gemmi/json.hpp>')
+                      final=pre+body
+                      clean,_=split(final)
+                      assert len(set(clean))==len(clean) and set(clean)==set(header)
+                      if src!=final:
+                          git('read-tree',tree)
+                          Path(path).write_text(final)
+                          git('add','--',path)
+                          tree=git('write-tree')
+                  if group in results:
+                      assert tree==results[group],(order,group,git('diff','--stat',results[group],tree))
+                  results[group]=tree
+                  current=git('commit-tree',tree,'-p',current,'-p',rev,'-m','Check '+' '.join(order[:i+1]))
+              return current
+          for order in itertools.permutations(revisions):
+              current=combine(order)
+          pre=results[frozenset(('487','519','520'))]
+          post=results[frozenset(revisions)]
+          assert pre==os.environ["PRE"] and post==os.environ["POST"]
+          assert len(results)==15 and seen=={'519','520'}
+          assert git('diff','--name-only',pre,post).splitlines()==['src/mmcif.cpp',path]
+          def changes(a,b):
+              return [s for s in git('diff','-U0',a,b).splitlines() if s.startswith(('+','-')) and not s.startswith(('+++','---')) and s!='+#include <gemmi/mmcif.hpp>']
+          assert changes(base,revisions[key])==changes(pre,post)
+          git('diff','--check',pre,post)
+          git('restore','--source='+current,'--staged','--worktree','--','.')
+          git('switch','--detach',current)
+          assert not git('status','--porcelain')
+          print('MATCH 24 orders, all 15 subsets identical after include reconciliation, candidate edits preserved',pre,post)
+          PY
+      - name: Build the matched readers and tests with Clang sanitizers
+        run: |
+          set -euo pipefail
+          clang++ --version
+          cat > verify-io.cpp <<'CPP'
+          #include <gemmi/cif.hpp>
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <gemmi/to_mmcif.hpp>
+          #include <gemmi/to_cif.hpp>
+          #include <gemmi/to_json.hpp>
+          #include <gemmi/json.hpp>
+          #include <cmath>
+          #include <fstream>
+          #include <iomanip>
+          #include <iostream>
+          #include <limits>
+          #include <sstream>
+          #include <string>
+          #include <vector>
+
+          struct Snapshot {
+            std::string ids, numbers, extras;
+            size_t chains=0,residues=0,atoms=0,aniso=0;
+          };
+
+          template<class T>
+          void append_bits(std::string& s,const T& n) {
+            s.append(reinterpret_cast<const char*>(&n),sizeof(n));
+          }
+
+          Snapshot inspect(const gemmi::Structure& st) {
+            Snapshot x;
+            std::ostringstream ids,extras;
+            for (const auto& model : st.models) {
+              ids<<"M "<<model.num<<'\n';
+              for (const auto& chain : model.chains) {
+                ++x.chains;
+                ids<<"C "<<std::quoted(chain.name)<<'\n';
+                for (const auto& res : chain.residues) {
+                  ++x.residues;
+                  ids<<"R "<<std::quoted(res.name)<<" "<<*res.seqid.num<<" "<<int(res.seqid.icode)<<'\n';
+                  extras<<"R "<<*res.label_seq<<" "<<std::quoted(res.subchain)<<" "
+                        <<std::quoted(res.entity_id)<<" "<<int(res.het_flag)<<'\n';
+                  for (const auto& a : res.atoms) {
+                    ++x.atoms;
+                    ids<<"A "<<std::quoted(a.name)<<" "<<int(a.altloc)<<'\n';
+                    extras<<"A "<<a.serial<<" "<<int(a.charge)<<" "<<a.element.name()<<'\n';
+                    append_bits(x.numbers,a.pos.x);
+                    append_bits(x.numbers,a.pos.y);
+                    append_bits(x.numbers,a.pos.z);
+                    append_bits(x.numbers,a.occ);
+                    append_bits(x.numbers,a.b_iso);
+                    const auto& u=a.aniso;
+                    if (u.u11!=0 || u.u22!=0 || u.u33!=0 || u.u12!=0 || u.u13!=0 || u.u23!=0)
+                      ++x.aniso;
+                    for (float f : {u.u11,u.u22,u.u33,u.u12,u.u13,u.u23})
+                      append_bits(x.numbers,f);
+                  }
+                }
+              }
+            }
+            x.ids=ids.str();
+            x.extras=extras.str();
+            return x;
+          }
+
+          void save(std::string path,const std::string& value) {
+            std::ofstream f(path,std::ios::binary);
+            f.exceptions(std::ios::badbit | std::ios::failbit);
+            f.write(value.data(),value.size());
+            f.close();
+          }
+
+          void dump(const std::string& prefix,const Snapshot& x) {
+            save(prefix+".ids",x.ids);
+            save(prefix+".numbers",x.numbers);
+            save(prefix+".extras",x.extras);
+          }
+
+          int main(int argc,char** argv) {
+            if (argc!=4) return 10;
+            const std::string file=argv[1],root=argv[2];
+            std::string msg;
+            if (!gemmi::check_cif_syntax_gz(file,&msg)) {
+              std::cerr<<msg<<'\n';
+              return 11;
+            }
+            auto source=gemmi::make_structure_from_block(gemmi::read_cif_gz(file).sole_block());
+            const Snapshot original=inspect(source);
+            std::cout<<"SOURCE "<<file<<" "<<source.models.size()<<" "<<original.chains<<" "
+                     <<original.residues<<" "<<original.atoms<<" "<<original.aniso<<std::endl;
+            if (original.atoms!=std::stoul(argv[3])) return 12;
+            dump(root+"/input",original);
+            for (bool exact : {false,true}) {
+              gemmi::MmcifOutputGroups groups(true);
+              groups.exact_numbers=exact;
+              const auto doc=gemmi::make_mmcif_document(source,groups);
+              for (bool json : {false,true}) {
+                std::ostringstream out;
+                if (json)
+                  gemmi::cif::write_mmjson_to_stream(out,doc);
+                else
+                  gemmi::cif::write_cif_to_stream(out,doc);
+                std::string text=out.str();
+                auto prefix=root+std::string(exact?"/exact":"/default")+(json?".json":".cif");
+                save(prefix,text);
+                auto document=json ? gemmi::cif::read_mmjson_insitu(&text[0],text.size())
+                                   : gemmi::cif::read_string(text);
+                auto restored=inspect(gemmi::make_structure_from_block(document.sole_block()));
+                dump(prefix,restored);
+                std::cout<<"ROUNDTRIP "<<file<<" "<<(exact?"exact":"default")<<" "
+                         <<(json?"mmJSON":"mmCIF")<<" atoms "<<restored.atoms<<" ids "
+                         <<(original.ids==restored.ids)<<" numbers "<<(original.numbers==restored.numbers)
+                         <<" extra "<<(original.extras==restored.extras)<<std::endl;
+                if (restored.atoms!=original.atoms) return 13;
+              }
+            }
+          }
+          CPP
+          cat >> CMakeLists.txt <<'CMAKE'
+
+          add_executable(verify_io verify-io.cpp)
+          target_link_libraries(verify_io PRIVATE gemmi_cpp)
+          CMAKE
+          git show "$PRE:src/mmcif.cpp" > src/mmcif.cpp
+          git show "$PRE:tests/cif.cpp" > tests/cif.cpp
+          git diff --exit-code "$PRE" -- src include tests
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_FLAGS_DEBUG="-g0 -O0 -D_GLIBCXX_ASSERTIONS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build --target verify_io cpptest --parallel 3
+          cp build/verify_io before
+          ctest --test-dir build -R '^cpptest$' --no-tests=error --output-on-failure -V
+          git show "$POST:src/mmcif.cpp" > src/mmcif.cpp
+          git show "$POST:tests/cif.cpp" > tests/cif.cpp
+          git diff --exit-code "$POST" -- src include tests
+          cmake --build build --target verify_io cpptest --parallel 3
+          cp build/verify_io after
+          ctest --test-dir build -R '^cpptest$' --no-tests=error --output-on-failure -V
+      - name: Read four compressed structures with both readers and compare full exports and parsed fields
+        run: |
+          set -euo pipefail
+          for name in 4UJD.cif.gz 4V60.cif.gz; do
+            curl -fsSL --retry 3 --max-time 90 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          gzip -c tests/5i55.cif > 5i55.cif.gz
+          python -u - <<'PY'
+          import subprocess as sp, tempfile, filecmp
+          from pathlib import Path
+          n=0
+          for filename,atoms in [('tests/1pfe.cif.gz',342),('5i55.cif.gz',218),('4UJD.cif.gz',223911),('4V60.cif.gz',241956)]:
+              with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
+                  roots=[Path(root)/name for name in ('before','after')]
+                  results=[]
+                  for folder in roots:
+                      folder.mkdir()
+                      proc=sp.run(['./'+folder.name,filename,str(folder),str(atoms)],capture_output=True,text=True)
+                      print(folder.name,proc.returncode,proc.stdout,proc.stderr[:1500])
+                      assert proc.returncode==0 and not proc.stderr
+                      results.append(proc.stdout)
+                  assert results[0]==results[1]
+                  a,b=roots
+                  names={f.name for f in a.iterdir()}
+                  assert names=={f.name for f in b.iterdir()} and len(names)==19
+                  for name in sorted(names):
+                      assert (a/name).stat().st_size>0 and filecmp.cmp(a/name,b/name,shallow=False),name
+                  for kind in ['cif','json']:
+                      for field in ['ids','numbers','extras']:
+                          field_path=a/('exact.'+kind+'.'+field)
+                          print('EXACT',filename,kind,field,filecmp.cmp(a/('input.'+field),field_path,shallow=False))
+                  print('PASS',filename,atoms,len(names),'files match between readers')
+                  n+=atoms
+          print('RESULT',n,'atoms, 4 compressed inputs, 16 serialized files and 60 field dumps match between readers')
+          PY
