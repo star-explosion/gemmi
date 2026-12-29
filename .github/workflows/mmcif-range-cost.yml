@@ -1,7 +1,7 @@
-name: Measure residue lookup work and both mmCIF changes on intact structures
+name: Compare gemmi contents across two builds and both entry points
 on:
   push:
-    branches: ['verify/mmcif-range-cost-1d691fd']
+    branches: ['verify/contents-installed-1d691fd']
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
           ref: 1d691fd491f89e07d8a04716facfabbc0358e638
           fetch-depth: 3
           persist-credentials: false
-      - name: Prepare the pinned mmCIF inputs and native driver
+      - name: Prepare the pinned mmCIF inputs and check both revisions
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 1d691fd491f89e07d8a04716facfabbc0358e638
@@ -22,157 +22,75 @@ jobs:
           test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
           git diff --check HEAD^^ HEAD
           test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
-          for name in 4UJD.cif.gz 4V60.cif.gz 3j3y.cif.gz 3SN6.cif 4YVS.cif; do
+          for name in 4V60.cif.gz 3SN6.cif; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
           done
-          test "$(wc -c < 4UJD.cif.gz)" = 5277895
           test "$(wc -c < 4V60.cif.gz)" = 5586679
-          test "$(wc -c < 3j3y.cif.gz)" = 45286939
           test "$(wc -c < 3SN6.cif)" = 2187159
-          test "$(wc -c < 4YVS.cif)" = 2912027
-          gzip -dk 4UJD.cif.gz 4V60.cif.gz 3j3y.cif.gz
-          g++ --version
-          grep -m1 'model name' /proc/cpuinfo
-          cat > lookup.cpp <<'CPP'
-          #include <gemmi/mmcif.hpp>
-          #include <gemmi/read_cif.hpp>
-          #include <algorithm>
-          #include <chrono>
-          #include <iomanip>
-          #include <iostream>
-          #include <string>
-          using namespace gemmi;
-          int main(int argc, char** argv) {
-            if (argc != 4) return 1;
-            std::string path=argv[1], mode=argv[2];
-            int repeat=std::stoi(argv[3]);
-            if (mode == "dump") {
-              Structure st=make_structure(read_cif_gz(path));
-              size_t chains=0, longest=0, residues=0, atoms=0;
-              std::cout << std::setprecision(17);
-              for (const auto& m : st.models) {
-                std::cout << "M " << m.num << '\n';
-                for (const auto& c : m.chains) {
-                  ++chains;
-                  longest=std::max(longest,c.residues.size());
-                  std::cout << "C " << c.name << '\n';
-                  for (const auto& r : c.residues) {
-                    ++residues;
-                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
-                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag) << '\n';
-                    for (const auto& a : r.atoms) {
-                      ++atoms;
-                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
-                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso
-                                << ' ' << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
-                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
-                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
-                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
-                    }
-                  }
-                }
-              }
-              std::cerr << "SHAPE " << st.models.size() << " " << chains << " " << residues << " " << atoms << " " << longest << '\n';
-              return atoms == 0;
-            }
-            using Clock=std::chrono::steady_clock;
-            cif::Document doc;
-            if (mode == "block") doc=read_cif_gz(path);
-            size_t guard=0;
-            for (int i=0;i<repeat;++i) {
-              auto start=Clock::now();
-              auto st=mode=="block" ? make_structure_from_block(doc.blocks.at(0)) : make_structure(read_cif_gz(path));
-              auto stop=Clock::now();
-              guard+=st.models.at(0).chains.at(0).residues.size();
-              std::cout << std::chrono::duration<double,std::milli>(stop-start).count() << "\n";
-            }
-            return guard==0;
-          }
-          CPP
-          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
-      - name: Build three uninstrumented readers with the same compiler and flags
+          gzip -dk 4V60.cif.gz
+      - name: Build the installed CLI and standalone program on upstream and candidate
         run: |
           set -euo pipefail
+          git log -3 --format=%H
+          grep -m1 'model name' /proc/cpuinfo
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
-          for target in master adjacent both; do
+          for target in master both; do
             case "$target" in
               master) rev=HEAD^^ ;;
-              adjacent) rev=HEAD^ ;;
               both) rev=HEAD ;;
             esac
             git show "$rev:src/mmcif.cpp" > src/mmcif.cpp
-            git diff --exit-code "$rev" -- src include
-            cmake --build build --target lookup --parallel 4
-            cp build/lookup "$target"
+            git diff --exit-code "$rev" -- src include prog
+            cmake --build build --parallel 4 --target gemmi_prog gemmi-contents
+            mkdir "$target"
+            cp build/gemmi build/gemmi-contents "$target/"
           done
-          if cmp -s master adjacent || cmp -s adjacent both; then exit 1; fi
-      - name: Separately verify every skipped search and count examined residue IDs
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          from pathlib import Path
-          p=Path("src/mmcif.cpp")
-          s=p.read_text()
-          def replace_once(s,part,text):
-              assert s.count(part)==1,part
-              return s.replace(part,text)
-          s=replace_once(s,'int min_seq_num = 0, max_seq_num = 0;',"""int min_seq_num = 0, max_seq_num = 0;
-                  size_t decodes=0, lookups=0, skipped=0, repeats=0, comparisons=0, saved=0, atoms=0;""")
-          s=replace_once(s,'const std::string& asym = asym_id.get(gap);','++atoms; const std::string& asym = asym_id.get(gap);')
-          s=replace_once(s,'prev_ins = ins;', '++decodes; prev_ins = ins;')
-          s=replace_once(s,'const int num = *rid.seqid.num;',"""const int num = *rid.seqid.num;
-                              ++lookups;
-                              auto* earlier = chain->find_residue(rid);
-                              size_t n = earlier ? size_t(earlier - chain->residues.data()) + 1 : chain->residues.size();
-                              comparisons += n;
-                              if (earlier) ++repeats;""")
-          s=replace_once(s,'min_seq_num = resi ? std::min(min_seq_num, num) : num;',"""if (earlier) throw std::runtime_error("incorrect range shortcut");
-                                  ++skipped;
-                                  saved += n;
-                                  min_seq_num = resi ? std::min(min_seq_num, num) : num;""")
-          k=s.index('        for (auto row : atom_table)',s.index('size_t decodes=0'))
-          i=s.index('\n        }',k)
-          assert 'resi->atoms' in s[k:i]
-          i+=len('\n        }')
-          s=s[:i]+r'''
-                  std::cerr << "PROBE " << atoms << " " << decodes << " " << lookups << " " << skipped
-                            << " " << repeats << " " << comparisons << " " << saved << '\n';''' + s[i:]
-          p.write_text('#include <iostream>\n'+s)
-          PY
-          cmake --build build --target lookup --parallel 4
-          cp build/lookup probe
-          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
-          git diff --exit-code HEAD -- src include tests
-      - name: Compare structured records and time only uninstrumented binaries in all six orders
+          git diff --exit-code HEAD -- src tests include prog
+          if cmp -s master/gemmi both/gemmi; then exit 1; fi
+      - name: Check normal output from both entry points and time gemmi contents
         run: |
           set -euo pipefail
           python -u - <<'PY'
-          import subprocess as sp, itertools, statistics as st, os
-          versions=['master','adjacent','both']
-          shapes={'3SN6':None,'4YVS':None,'4UJD':223911,'4V60':241956,'3j3y':2116800}
-          for code,expected in shapes.items():
-              path=code+'.cif'
-              for v in versions+['probe']:
-                  with open(v+'.out','wb') as f:
-                      lines=sp.run(['./'+v,path,'dump','1'],stdout=f,stderr=sp.PIPE,text=True,check=True).stderr.splitlines()
-                  if v!='master':sp.run(['cmp','master.out',v+'.out'],check=True)
-                  if v=='probe':
-                      print('CHECK',code,lines)
-                      m,c,res,atoms,longest=map(int,next(s for s in lines if s.startswith('SHAPE ')).split()[1:])
-                      n,decodes,lookups,skip,revisits,comp,saved=map(int,next(s for s in lines if s.startswith('PROBE ')).split()[1:])
-                      assert (expected is None or atoms==expected) and atoms==n and lookups==res+revisits and skip<=res and saved<=comp
-                      print('PROFILE',code,'atoms chains residues maxchain',n,c,res,longest,'decodes lookups skips revisits',decodes,lookups,skip,revisits,'comparisons without/with range',comp,comp-saved)
-              for mode in ('block','file'):
-                  count=(2 if mode=='block' else 1) if code=='3j3y' else (5 if mode=='block' else 2) if code[0]=='4' and code!='4YVS' else 10
-                  trials=[]
-                  for i,order in enumerate([versions]+list(itertools.permutations(versions))):
-                      times={}
-                      for v in order:
-                          vals=sp.check_output(['./'+v,path,mode,str(count)],text=True).splitlines()
-                          assert len(vals)==count
-                          times[v]=st.mean(map(float,vals))
-                      if i:trials.append([times[x] for x in versions])
-                  print('TIMES',code,mode,count,[[round(t,4) for t in ts] for ts in trials])
-                  a,b,c=(st.median(col) for col in zip(*trials))
-                  print('RESULT',code,mode,'ms',*[round(x,4)for x in (a,b,c)],'median paired % and wins for 1-0 2-1 2-0',[(round(st.median(100*(1-t[j]/t[i])for t in trials),3),sum(t[j]<t[i]for t in trials))for i,j in ((0,1),(1,2),(0,2))])
+          import time,statistics as st,subprocess as sp
+          versions=['master','both']
+          for path in ('tests/5i55.cif','tests/1pfe.cif.gz','3SN6.cif','4V60.cif','4V60.cif.gz'):
+              for option in ([],['-b'],['--select=//A']):
+                  outputs=[]
+                  for name in versions:
+                      for cmd in [['./'+name+'/gemmi','contents'],['./'+name+'/gemmi-contents']]:
+                          p=sp.run(cmd+option+[path],check=True,capture_output=True)
+                          outputs.append((p.stdout,p.stderr))
+                  assert all(o==outputs[0] for o in outputs) and outputs[0][0]
+                  print('MATCH',path,option,len(outputs[0][0]),len(outputs[0][1]),'both versions and both entry points')
+              if path.startswith('tests/'): continue
+              times=[[],[]]
+              for i in range(-2,12):
+                  pair=[]
+                  for j in ((0,1) if i%2 else (1,0)):
+                      cmd=['./'+versions[j]+'/gemmi','contents',path]
+                      t=time.perf_counter_ns()
+                      p=sp.run(cmd,capture_output=True,check=True)
+                      elapsed=(time.perf_counter_ns()-t)/1e6
+                      pair.append((p.stdout,p.stderr))
+                      if i>=0:times[j].append(elapsed)
+                  assert pair[0]==pair[1] and pair[0][0]
+              print("SAMPLES",path,times)
+              print("RESULT",path,"median ms",*[round(st.median(x),3)for x in times],"paired %",round(st.median(100*(1-b/a)for a,b in zip(*times)),2),"wins",sum(b<a for a,b in zip(*times)),len(times[0]))
+          PY
+      - name: Record baseline and candidate exit status for the documented dihedral option
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import subprocess as sp
+          for path in ('tests/1pfe.cif.gz','tests/5i55.cif','3SN6.cif'):
+              for mode in ('installed','standalone'):
+                  result=[]
+                  for rev in ('master','both'):
+                      cmd=['./'+rev+'/gemmi','contents'] if mode=='installed' else ['./'+rev+'/gemmi-contents']
+                      p=sp.run(cmd+['--dihedrals',path],capture_output=True)
+                      result.append((p.returncode,p.stdout,p.stderr))
+                  print('STATUS',path,mode,'upstream, candidate',[(s,len(o),len(e))for s,o,e in result])
+                  assert result[0]==result[1]
+                  if result[0][0]!=0:
+                      print(f'::warning::The upstream and candidate {mode} commands both exit with status {result[0][0]} for --dihedrals on {path}. Only parity is tested here.')
           PY
