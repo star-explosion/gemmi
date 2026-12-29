@@ -1,13 +1,19 @@
-name: Measure residue lookup work and both mmCIF changes on intact structures
+name: Compare both mmCIF reader changes separately in gemmi-contents
 on:
   push:
-    branches: ['verify/mmcif-range-cost-1d691fd']
+    branches: ['verify/contents-factorial-1d691fd']
 permissions:
   contents: read
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    env:
+      CXX: ${{ matrix.compiler }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -90,89 +96,115 @@ jobs:
           }
           CPP
           printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
-      - name: Build three uninstrumented readers with the same compiler and flags
+      - name: Isolate each change and compile four versions of the same CLI
         run: |
           set -euo pipefail
-          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
-          for target in master adjacent both; do
-            case "$target" in
-              master) rev=HEAD^^ ;;
-              adjacent) rev=HEAD^ ;;
-              both) rev=HEAD ;;
-            esac
-            git show "$rev:src/mmcif.cpp" > src/mmcif.cpp
-            git diff --exit-code "$rev" -- src include
-            cmake --build build --target lookup --parallel 4
-            cp build/lookup "$target"
-          done
-          if cmp -s master adjacent || cmp -s adjacent both; then exit 1; fi
-      - name: Separately verify every skipped search and count examined residue IDs
-        run: |
-          set -euo pipefail
+          git log -3 --format=%H
+          git show HEAD^^:src/mmcif.cpp > master.cpp
+          git show HEAD^:src/mmcif.cpp > adjacent.cpp
+          git show HEAD:src/mmcif.cpp > both.cpp
           python - <<'PY'
+          import textwrap
           from pathlib import Path
-          p=Path("src/mmcif.cpp")
-          s=p.read_text()
-          def replace_once(s,part,text):
-              assert s.count(part)==1,part
-              return s.replace(part,text)
-          s=replace_once(s,'int min_seq_num = 0, max_seq_num = 0;',"""int min_seq_num = 0, max_seq_num = 0;
-                  size_t decodes=0, lookups=0, skipped=0, repeats=0, comparisons=0, saved=0, atoms=0;""")
-          s=replace_once(s,'const std::string& asym = asym_id.get(gap);','++atoms; const std::string& asym = asym_id.get(gap);')
-          s=replace_once(s,'prev_ins = ins;', '++decodes; prev_ins = ins;')
-          s=replace_once(s,'const int num = *rid.seqid.num;',"""const int num = *rid.seqid.num;
-                              ++lookups;
-                              auto* earlier = chain->find_residue(rid);
-                              size_t n = earlier ? size_t(earlier - chain->residues.data()) + 1 : chain->residues.size();
-                              comparisons += n;
-                              if (earlier) ++repeats;""")
-          s=replace_once(s,'min_seq_num = resi ? std::min(min_seq_num, num) : num;',"""if (earlier) throw std::runtime_error("incorrect range shortcut");
-                                  ++skipped;
-                                  saved += n;
-                                  min_seq_num = resi ? std::min(min_seq_num, num) : num;""")
-          k=s.index('        for (auto row : atom_table)',s.index('size_t decodes=0'))
-          i=s.index('\n        }',k)
-          assert 'resi->atoms' in s[k:i]
-          i+=len('\n        }')
-          s=s[:i]+r'''
-                  std::cerr << "PROBE " << atoms << " " << decodes << " " << lookups << " " << skipped
-                            << " " << repeats << " " << comparisons << " " << saved << '\n';''' + s[i:]
-          p.write_text('#include <iostream>\n'+s)
+          base,first,full=(Path(f+'.cpp').read_text() for f in ('master','adjacent','both'))
+          snippet=full[full.index("                    // A number outside this chain"):full.index("                    if (resi->atoms.empty())",full.index("// A number outside this chain"))]
+          header=next(l for l in full.splitlines(True) if l.startswith('#include <algorithm>'))
+          limits=next(l for l in full.splitlines(True)if 'int min_seq_num = 0, max_seq_num = 0;' in l)
+          def with_range(src,spaces):
+              lookup=' '*spaces+'resi = chain->find_or_add_residue(rid);\n'
+              assert src.count(lookup)==1 and src.count('#include <array>')==1 and src.count('        Residue *resi = nullptr;\n')==1
+              src=src.replace('#include <array>',header+'#include <array>').replace('        Residue *resi = nullptr;\n','        Residue *resi = nullptr;\n'+limits)
+              return src.replace(lookup,textwrap.indent(textwrap.dedent(snippet),' '*spaces))
+          assert with_range(first,20)==full
+          short=with_range(base,16)
+          assert 'prev_gap' not in short and 'prev_ins' not in short and 'min_seq_num' in short
+          Path('bounds.cpp').write_text(short)
+          print('MATCH adding the range test alone to the first change reconstructs the full source')
           PY
-          cmake --build build --target lookup --parallel 4
-          cp build/lookup probe
-          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
-          git diff --exit-code HEAD -- src include tests
-      - name: Compare structured records and time only uninstrumented binaries in all six orders
+          diff -u master.cpp bounds.cpp || test $? = 1
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER="$CXX" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          "$CXX" --version
+          for target in master adjacent bounds both; do
+            cp "$target.cpp" src/mmcif.cpp
+            cmake --build build --parallel 4 --target lookup gemmi-contents
+            mkdir "$target"
+            cp build/gemmi-contents build/lookup "$target/"
+            cmp src/mmcif.cpp "$target.cpp"
+          done
+          git diff --exit-code HEAD -- src tests include prog
+          for a in master adjacent bounds; do
+            if cmp -s "$a/gemmi-contents" both/gemmi-contents; then exit 1; fi
+          done
+          cmake --build build --parallel 4 --target cpptest
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Compare full reader output under different line endings and compression
         run: |
           set -euo pipefail
           python -u - <<'PY'
-          import subprocess as sp, itertools, statistics as st, os
-          versions=['master','adjacent','both']
-          shapes={'3SN6':None,'4YVS':None,'4UJD':223911,'4V60':241956,'3j3y':2116800}
-          for code,expected in shapes.items():
-              path=code+'.cif'
-              for v in versions+['probe']:
-                  with open(v+'.out','wb') as f:
-                      lines=sp.run(['./'+v,path,'dump','1'],stdout=f,stderr=sp.PIPE,text=True,check=True).stderr.splitlines()
-                  if v!='master':sp.run(['cmp','master.out',v+'.out'],check=True)
-                  if v=='probe':
-                      print('CHECK',code,lines)
-                      m,c,res,atoms,longest=map(int,next(s for s in lines if s.startswith('SHAPE ')).split()[1:])
-                      n,decodes,lookups,skip,revisits,comp,saved=map(int,next(s for s in lines if s.startswith('PROBE ')).split()[1:])
-                      assert (expected is None or atoms==expected) and atoms==n and lookups==res+revisits and skip<=res and saved<=comp
-                      print('PROFILE',code,'atoms chains residues maxchain',n,c,res,longest,'decodes lookups skips revisits',decodes,lookups,skip,revisits,'comparisons without/with range',comp,comp-saved)
-              for mode in ('block','file'):
-                  count=(2 if mode=='block' else 1) if code=='3j3y' else (5 if mode=='block' else 2) if code[0]=='4' and code!='4YVS' else 10
-                  trials=[]
-                  for i,order in enumerate([versions]+list(itertools.permutations(versions))):
-                      times={}
-                      for v in order:
-                          vals=sp.check_output(['./'+v,path,mode,str(count)],text=True).splitlines()
-                          assert len(vals)==count
-                          times[v]=st.mean(map(float,vals))
-                      if i:trials.append([times[x] for x in versions])
-                  print('TIMES',code,mode,count,[[round(t,4) for t in ts] for ts in trials])
-                  a,b,c=(st.median(col) for col in zip(*trials))
-                  print('RESULT',code,mode,'ms',*[round(x,4)for x in (a,b,c)],'median paired % and wins for 1-0 2-1 2-0',[(round(st.median(100*(1-t[j]/t[i])for t in trials),3),sum(t[j]<t[i]for t in trials))for i,j in ((0,1),(1,2),(0,2))])
+          import subprocess as sp,shutil,os
+          from pathlib import Path
+          versions=('master','adjacent','bounds','both')
+          for group in ('lf','crlf','gz'):
+              Path(group).mkdir()
+          for name in ('4UJD','4V60','3SN6','4YVS','3j3y'):
+              p=Path(name+'.cif')
+              os.link(p,'lf/'+p.name)
+              if name in ('4V60','3SN6'):
+                  with p.open('rb')as src,open('crlf/'+p.name,'wb')as dest:
+                      for line in src:
+                          dest.write(line.rstrip(b'\r\n')+b'\r\n')
+              if Path(p.name+'.gz').exists():
+                  os.link(p.name+'.gz','gz/'+p.name+'.gz')
+          for name in ('4V60','3SN6'):
+              ref=None
+              for group in ('lf','crlf')+(('gz',) if name=='4V60' else ()):
+                  path=Path(group,name+'.cif'+('.gz' if group=='gz' else ''))
+                  for v in versions:
+                      with Path('current.txt').open('wb') as out:
+                          p=sp.run(['./'+v+'/lookup',str(path),'dump','1'],stdout=out,stderr=sp.PIPE,check=True)
+                      assert p.stderr.startswith(b'SHAPE ') and Path('current.txt').stat().st_size>0
+                      if ref is None:
+                          ref=p.stderr
+                          shutil.copyfile('current.txt','reference.txt')
+                      assert ref==p.stderr
+                      sp.run(['cmp','reference.txt','current.txt'],check=True)
+                  print('FIELDS',path,ref.decode().strip(),len(versions),'same')
+          for path in ('tests/1pfe.cif.gz','tests/5i55.cif','lf/3SN6.cif','crlf/3SN6.cif'):
+              for opts in ([],['-b'],['--dihedrals'],['--select=//A']):
+                  results=[]
+                  for v in versions:
+                      p=sp.run(['./'+v+'/gemmi-contents',*opts,path],capture_output=True)
+                      results.append((p.returncode,p.stdout,p.stderr))
+                  assert all(x==results[0] for x in results),(path,opts,[(s,len(out),err[:80]) for s,out,err in results])
+                  if not opts: assert p.returncode==0 and p.stdout
+                  print('CLI',path,opts,p.returncode,len(p.stdout),len(p.stderr))
+          print('MATCH contents: 16 cases in all four builds')
+          PY
+      - name: Measure end-to-end gemmi-contents execution in balanced orders
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import subprocess as sp,time,statistics as st,os
+          from pathlib import Path
+          versions=('master','adjacent','bounds','both')
+          orders=[tuple((x+i)%4 for x in (0,1,3,2)) for i in range(4)]
+          assert len({(a,b)for row in orders for a,b in zip(row,row[1:])})==12
+          print('ENV',os.getenv('CXX'),versions,'orders',orders)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines()if 'model name'in x))
+          for path in ('lf/3SN6.cif','crlf/3SN6.cif','lf/4YVS.cif','lf/4UJD.cif','gz/4UJD.cif.gz','lf/4V60.cif','crlf/4V60.cif','gz/4V60.cif.gz','gz/3j3y.cif.gz'):
+              ref=None
+              samples=[]
+              for index,order in enumerate([(0,1,2,3)]+(orders if '3j3y' in path else orders+orders[::-1])):
+                  elapsed=[0]*4
+                  for i in order:
+                      cmd=['./'+versions[i]+'/gemmi-contents',path]
+                      t=time.perf_counter_ns()
+                      p=sp.run(cmd,capture_output=True,check=True)
+                      elapsed[i]=(time.perf_counter_ns()-t)/1e6
+                      if ref is None: ref=(p.stdout,p.stderr)
+                      assert p.stdout and ref==(p.stdout,p.stderr),(path,versions[i],index)
+                  if index: samples.append(elapsed)
+              print('SAMPLES',path,[[round(x,3)for x in trial]for trial in samples])
+              print('RESULT',path,len(samples),'medians ms',*[round(st.median(x),3)for x in zip(*samples)],'paired % wins 1/0 2/0 3/0 3/1 3/2',[(round(st.median(100*(1-t[j]/t[i])for t in samples),2),sum(t[j]<t[i]for t in samples))for j,i in ((1,0),(2,0),(3,0),(3,1),(3,2))])
+          print('MATCH all process status, stdout and stderr within each timed input')
           PY
