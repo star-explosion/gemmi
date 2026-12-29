@@ -1,0 +1,352 @@
+name: Combine mmCIF changes on the current base and check compressed inputs
+on:
+  push:
+    branches: ['verify/mmcif-current-combined-1d691fd']
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 90b4b65d8c098c686c6cefe2d126561f016dfded
+      TIP: 1d691fd491f89e07d8a04716facfabbc0358e638
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check all orders and isolate test include overlaps
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/487/head:refs/check/487 refs/pull/519/head:refs/check/519 refs/pull/520/head:refs/check/520
+          python -u - <<'PY'
+          import itertools, os, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          base=os.environ['BASE']
+          revisions={'487':'8743862cd70712614a5f5a92565a2eaae629c040',
+                     '519':'ece9142d72e545fae3de3e0427220248ef33f9ea',
+                     '520':'330673c6c4900f1ffe46f43dd5c5cb6f3f09050d',
+                     'reader':os.environ['TIP']}
+          key='reader'
+          path='tests/cif.cpp'
+          def split(src):
+              header,sep,rest=src.partition('namespace cif = gemmi::cif;')
+              assert sep and '<<<<<<<' not in rest and '>>>>>>>' not in rest
+              assert all(not l.strip() or l.startswith(('#include ','<<<<<<<','=======','>>>>>>>')) for l in header.splitlines()),header
+              return [l for l in header.splitlines() if l.startswith('#include ')],sep+rest
+          for n in ('487','519','520'):
+              assert git('rev-parse','refs/check/'+n)==revisions[n]
+          for n,rev in revisions.items():
+              mergebase=git('merge-base',base,rev)
+              changed=git('diff','--name-only',mergebase,rev).splitlines()
+              assert all(p=='docs/mol.rst' or (n=='487' and p=='CMakeLists.txt') or (p.startswith(('src/','tests/','python/','include/gemmi/')) and p.endswith(('.cpp','.hpp','.py'))) for p in changed),changed
+              print('INPUT',n,rev,changed)
+          results={}
+          seen=set()
+          def combine(order):
+              current=base
+              for i,n in enumerate(order):
+                  group=frozenset(order[:i+1])
+                  rev=revisions[n]
+                  proc=sp.run(['git','merge-tree','--write-tree','--name-only',current,rev],capture_output=True,text=True)
+                  assert proc.returncode in (0,1),proc.stderr
+                  tree,*conflicts=proc.stdout.split('\n\n',1)[0].splitlines()
+                  if conflicts:
+                      print('CONTROL conflict',order[:i+1],conflicts)
+                      assert conflicts==[path] and {'519','520'}<=group and n in ('519','520')
+                      seen.add(n)
+                  # Only reconcile the include list. Never rewrite test bodies or production code.
+                  src=sp.check_output(['git','show',tree+':'+path],text=True)
+                  header,body=split(src)
+                  if {'519','520'}<=group or {'519',key}<=group:
+                      source519=sp.check_output(['git','show',revisions['519']+':'+path],text=True)
+                      pre=source519.split('namespace cif = gemmi::cif;')[0]
+                      if '520' in group:
+                          pre=pre.replace('#include <gemmi/json.hpp>', '#include <gemmi/cif.hpp>\n#include <gemmi/json.hpp>')
+                      final=pre+body
+                      clean,_=split(final)
+                      assert len(set(clean))==len(clean) and set(clean)==set(header)
+                      if src!=final:
+                          git('read-tree',tree)
+                          Path(path).write_text(final)
+                          git('add','--',path)
+                          tree=git('write-tree')
+                  if group in results:
+                      assert tree==results[group],(order,group,git('diff','--stat',results[group],tree))
+                  results[group]=tree
+                  current=git('commit-tree',tree,'-p',current,'-p',rev,'-m','Check '+' '.join(order[:i+1]))
+              return current
+          for order in itertools.permutations(revisions):
+              current=combine(order)
+          pre=results[frozenset(('487','519','520'))]
+          post=results[frozenset(revisions)]
+          assert len(results)==15 and seen=={'519','520'}
+          assert git('diff','--name-only',pre,post).splitlines()==['src/mmcif.cpp',path]
+          def changes(a,b):
+              return [s for s in git('diff','-U0',a,b).splitlines() if s.startswith(('+','-')) and not s.startswith(('+++','---')) and s!='+#include <gemmi/mmcif.hpp>']
+          assert changes(base,revisions[key])==changes(pre,post)
+          git('diff','--check',pre,post)
+          git('restore','--source='+current,'--staged','--worktree','--','.')
+          git('switch','--detach',current)
+          assert not git('status','--porcelain')
+          print('MATCH 24 orders, all 15 subsets identical after include reconciliation, candidate edits preserved',pre,post)
+          PY
+      - name: Compile the combined reader, C++ tests and Python module
+        run: |
+          set -eu
+          python -m pip install 'nanobind>=2.4,<4' numpy
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUSE_PYTHON=ON -DPython_EXECUTABLE="$(which python)" -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target cpptest gemmi_py --parallel 3
+          git diff --exit-code HEAD -- src include tests python
+      - name: Run the C++ tests and verify expected cases were compiled
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+          exe=$(find build -type f -name cpptest -executable | head -1)
+          "$exe" --list-test-cases > cases.txt
+          grep -F 'mmCIF residue fields changing between consecutive atoms' cases.txt
+          grep -F 'atom-site round-trip precision' cases.txt
+          grep -F 'syntax check at loop boundaries' cases.txt
+          grep -F 'SEQADV alignment IDs after deduplicate_entities' cases.txt
+      - name: Test the combined Python module and verify the new tests ran
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/build/py"
+          python -c 'import gemmi,sys,pathlib,numpy;print("ENV",sys.version,numpy.__version__,gemmi.__file__);assert pathlib.Path(gemmi.__file__).resolve().is_relative_to(pathlib.Path("build/py").resolve())'
+          python -m unittest discover -v -s tests/ 2>&1 | tee results.txt
+          grep -E '^test_round_trip_precision .* ok$' results.txt
+          test "$(grep -Ec '^test_(seqadv_|no_seqadv|struct_ref_seq_dif_to_pdb).* ok$' results.txt)" -ge 9
+          grep -E '^test_item_iset_out_of_range .* ok$' results.txt
+          grep -E '^test_unpickling_corrupted_data .* ok$' results.txt
+  sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 90b4b65d8c098c686c6cefe2d126561f016dfded
+      TIP: 1d691fd491f89e07d8a04716facfabbc0358e638
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1d691fd491f89e07d8a04716facfabbc0358e638
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check all orders and isolate test include overlaps
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/487/head:refs/check/487 refs/pull/519/head:refs/check/519 refs/pull/520/head:refs/check/520
+          python -u - <<'PY'
+          import itertools, os, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          base=os.environ['BASE']
+          revisions={'487':'8743862cd70712614a5f5a92565a2eaae629c040',
+                     '519':'ece9142d72e545fae3de3e0427220248ef33f9ea',
+                     '520':'330673c6c4900f1ffe46f43dd5c5cb6f3f09050d',
+                     'reader':os.environ['TIP']}
+          key='reader'
+          path='tests/cif.cpp'
+          def split(src):
+              header,sep,rest=src.partition('namespace cif = gemmi::cif;')
+              assert sep and '<<<<<<<' not in rest and '>>>>>>>' not in rest
+              assert all(not l.strip() or l.startswith(('#include ','<<<<<<<','=======','>>>>>>>')) for l in header.splitlines()),header
+              return [l for l in header.splitlines() if l.startswith('#include ')],sep+rest
+          for n in ('487','519','520'):
+              assert git('rev-parse','refs/check/'+n)==revisions[n]
+          for n,rev in revisions.items():
+              mergebase=git('merge-base',base,rev)
+              changed=git('diff','--name-only',mergebase,rev).splitlines()
+              assert all(p=='docs/mol.rst' or (n=='487' and p=='CMakeLists.txt') or (p.startswith(('src/','tests/','python/','include/gemmi/')) and p.endswith(('.cpp','.hpp','.py'))) for p in changed),changed
+              print('INPUT',n,rev,changed)
+          results={}
+          seen=set()
+          def combine(order):
+              current=base
+              for i,n in enumerate(order):
+                  group=frozenset(order[:i+1])
+                  rev=revisions[n]
+                  proc=sp.run(['git','merge-tree','--write-tree','--name-only',current,rev],capture_output=True,text=True)
+                  assert proc.returncode in (0,1),proc.stderr
+                  tree,*conflicts=proc.stdout.split('\n\n',1)[0].splitlines()
+                  if conflicts:
+                      print('CONTROL conflict',order[:i+1],conflicts)
+                      assert conflicts==[path] and {'519','520'}<=group and n in ('519','520')
+                      seen.add(n)
+                  # Only reconcile the include list. Never rewrite test bodies or production code.
+                  src=sp.check_output(['git','show',tree+':'+path],text=True)
+                  header,body=split(src)
+                  if {'519','520'}<=group or {'519',key}<=group:
+                      source519=sp.check_output(['git','show',revisions['519']+':'+path],text=True)
+                      pre=source519.split('namespace cif = gemmi::cif;')[0]
+                      if '520' in group:
+                          pre=pre.replace('#include <gemmi/json.hpp>', '#include <gemmi/cif.hpp>\n#include <gemmi/json.hpp>')
+                      final=pre+body
+                      clean,_=split(final)
+                      assert len(set(clean))==len(clean) and set(clean)==set(header)
+                      if src!=final:
+                          git('read-tree',tree)
+                          Path(path).write_text(final)
+                          git('add','--',path)
+                          tree=git('write-tree')
+                  if group in results:
+                      assert tree==results[group],(order,group,git('diff','--stat',results[group],tree))
+                  results[group]=tree
+                  current=git('commit-tree',tree,'-p',current,'-p',rev,'-m','Check '+' '.join(order[:i+1]))
+              return current
+          for order in itertools.permutations(revisions):
+              current=combine(order)
+          pre=results[frozenset(('487','519','520'))]
+          post=results[frozenset(revisions)]
+          assert len(results)==15 and seen=={'519','520'}
+          assert git('diff','--name-only',pre,post).splitlines()==['src/mmcif.cpp',path]
+          def changes(a,b):
+              return [s for s in git('diff','-U0',a,b).splitlines() if s.startswith(('+','-')) and not s.startswith(('+++','---')) and s!='+#include <gemmi/mmcif.hpp>']
+          assert changes(base,revisions[key])==changes(pre,post)
+          git('diff','--check',pre,post)
+          git('restore','--source='+current,'--staged','--worktree','--','.')
+          git('switch','--detach',current)
+          assert not git('status','--porcelain')
+          Path('../pre-tree').write_text(pre)
+          print('MATCH 24 orders, all 15 subsets identical after include reconciliation, candidate edits preserved',pre,post)
+          PY
+      - name: Compile both combined revisions with ASan and UBSan
+        run: |
+          set -euo pipefail
+          cat > inspect.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <iostream>
+          #include <iomanip>
+          #include <string>
+          int main() {
+            std::string path;
+            while (std::getline(std::cin, path)) {
+              std::string msg;
+              if (!gemmi::check_cif_syntax_gz(path, &msg)) {
+                std::cerr << path << " " << msg << '\n';
+                return 1;
+              }
+              auto doc = gemmi::read_cif_gz(path);
+              auto s = gemmi::make_structure_from_block(doc.sole_block());
+              std::cout << "file " << path << '\n' << std::hexfloat;
+              for (const auto& m : s.models) {
+                std::cout << "model " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "chain " << std::quoted(c.name) << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "res " << std::quoted(r.name) << " " << *r.seqid.num << " "
+                              << int(r.seqid.icode) << " " << *r.label_seq << " "
+                              << std::quoted(r.subchain) << " " << std::quoted(r.entity_id)
+                              << " " << int(r.het_flag) << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "atom " << a.serial << " " << std::quoted(a.name) << " "
+                                << int(a.altloc) << " " << a.pos.x << " " << a.pos.y << " "
+                                << a.pos.z << " " << a.occ << " " << a.b_iso << '\n';
+                  }
+                }
+              }
+            }
+          }
+          CPP
+          cat >> CMakeLists.txt <<'CMAKE'
+
+          add_executable(inspect_ids inspect.cpp)
+          target_link_libraries(inspect_ids PRIVATE gemmi_cpp)
+          CMAKE
+          git show "$(cat ../pre-tree):src/mmcif.cpp" > src/mmcif.cpp
+          git diff --exit-code "$(cat ../pre-tree)" -- src include
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_FLAGS_DEBUG="-g0 -O0 -D_GLIBCXX_ASSERTIONS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build --target inspect_ids --parallel 3
+          cp build/inspect_ids before
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src include tests
+          cmake --build build --target inspect_ids cpptest --parallel 3
+          cp build/inspect_ids after
+          if cmp -s before after; then exit 1; fi
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+      - name: Compare gzip and plain atom records, including CRLF, repeated residues and optional columns
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import gzip, itertools, random, subprocess
+          from pathlib import Path
+          cases=[]
+          expected={}
+          def save(name,text,want=None):
+              for sep,tag in [('\n','lf'),('\r\n','crlf')]:
+                  raw=text.replace('\r\n','\n').replace('\n',sep).encode('latin-1')
+                  for compressed in (False, True):
+                      f=f'{name}-{tag}.cif'+('.gz' if compressed else '')
+                      Path(f).write_bytes(gzip.compress(raw) if compressed else raw)
+                      cases.append(f)
+                      if want is not None:
+                          expected[f]=want
+          for src in ['tests/5i55.cif','tests/1pfe.cif.gz']:
+              raw=Path(src).read_bytes()
+              if src.endswith('.gz'):
+                  raw=gzip.decompress(raw)
+              save(Path(src).stem,raw.decode('latin-1'))
+          rng=random.Random(1031)
+          for i,(ins,auth,models,order) in enumerate(itertools.product([False,True],[False,True],[1,2],range(6))):
+              cols='id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id Cartn_x Cartn_y Cartn_z'.split()
+              if ins: cols+=['pdbx_PDB_ins_code']
+              if auth: cols+=['auth_asym_id','auth_seq_id','auth_comp_id']
+              if models==2: cols+=['pdbx_PDB_model_num']
+              rows=['data_case','loop_']+['_atom_site.'+k for k in cols]
+              serial=0
+              want=[]
+              for model in range(1,models+1):
+                  for chain in ['A','B','C']:
+                      entries=[(num,code,comp,j) for num in list(range(-3,13))+[1001,1002] for code in (['?','A'] if ins else ['?']) for comp in ['GLY','SER'] for j in range(3)]
+                      if order==1: entries.reverse()
+                      if order==2: entries.sort(key=lambda t:t[-1])
+                      if order==3: entries=entries[::2]+entries[1::2]
+                      if order>=4: rng.shuffle(entries)
+                      groups={}
+                      for number,code,comp,j in entries:
+                          serial+=1
+                          quote="'" if serial%3 else ''
+                          data=[serial,'C',['C','CA','CB'][j],'.',comp,chain,number,'1.25','2.75','-3.5']
+                          if ins:data+=[code.lower() if j==1 else code]
+                          if auth:data+=[quote+chain+quote,number,quote+comp+quote]
+                          if models==2:data+=[model]
+                          rows.append(' '.join(map(str,data)))
+                          groups.setdefault((number,code,comp),[]).append(serial)
+                      want.extend(groups.values())
+              save('case'+str(i),'\n'.join(rows)+'\n',want)
+          payload='\n'.join(cases)+'\n'
+          def inspect(exe):
+              out=subprocess.check_output(['./'+exe],input=payload,text=True)
+              files={}
+              for line in out.splitlines():
+                  if line.startswith('file '):
+                      key=line.split()[1]
+                      files[key]=[]
+                  elif line.startswith('res '):files[key].append([])
+                  elif line.startswith('atom '):files[key][-1].append(int(line.split()[1]))
+              assert list(files)==cases
+              for k,groups in files.items():
+                  assert groups and all(groups),k
+                  if k in expected:assert groups==expected[k],(k,groups[:4],expected[k][:4])
+              print('CHECK',exe,len(files),sum(len(g) for g in files.values()),sum(len(v) for g in files.values() for v in g),len(expected))
+              return out
+          a,b=inspect('before'),inspect('after')
+          assert a==b
+          print('MATCH',len(cases),'combined inputs with identical model, chain, residue and atom fields')
+          PY
