@@ -1,0 +1,184 @@
+name: Check mmCIF residue range boundaries and upstream test combinations
+on:
+  push:
+    branches: ['verify/mmcif-bounds-test-aa4f44e']
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 90b4b65d8c098c686c6cefe2d126561f016dfded
+      TIP: aa4f44eb140f5c9561988c4ae853066407e63e30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check all orders and isolate test include overlaps
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git fetch --no-tags https://github.com/project-gemmi/gemmi.git refs/pull/487/head:refs/check/487 refs/pull/519/head:refs/check/519 refs/pull/520/head:refs/check/520
+          python -u - <<'PY'
+          import itertools, os, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          base=os.environ['BASE']
+          revisions={'487':'8743862cd70712614a5f5a92565a2eaae629c040',
+                     '519':'ece9142d72e545fae3de3e0427220248ef33f9ea',
+                     '520':'330673c6c4900f1ffe46f43dd5c5cb6f3f09050d',
+                     'reader':os.environ['TIP']}
+          key='reader'
+          path='tests/cif.cpp'
+          def split(src):
+              header,sep,rest=src.partition('namespace cif = gemmi::cif;')
+              assert sep and '<<<<<<<' not in rest and '>>>>>>>' not in rest
+              assert all(not l.strip() or l.startswith(('#include ','<<<<<<<','=======','>>>>>>>')) for l in header.splitlines()),header
+              return [l for l in header.splitlines() if l.startswith('#include ')],sep+rest
+          for n in ('487','519','520'):
+              assert git('rev-parse','refs/check/'+n)==revisions[n]
+          for n,rev in revisions.items():
+              mergebase=git('merge-base',base,rev)
+              changed=git('diff','--name-only',mergebase,rev).splitlines()
+              assert all(p=='docs/mol.rst' or (n=='487' and p=='CMakeLists.txt') or (p.startswith(('src/','tests/','python/','include/gemmi/')) and p.endswith(('.cpp','.hpp','.py'))) for p in changed),changed
+              print('INPUT',n,rev,changed)
+          results={}
+          seen=set()
+          def combine(order):
+              current=base
+              for i,n in enumerate(order):
+                  group=frozenset(order[:i+1])
+                  rev=revisions[n]
+                  proc=sp.run(['git','merge-tree','--write-tree','--name-only',current,rev],capture_output=True,text=True)
+                  assert proc.returncode in (0,1),proc.stderr
+                  tree,*conflicts=proc.stdout.split('\n\n',1)[0].splitlines()
+                  if conflicts:
+                      print('CONTROL conflict',order[:i+1],conflicts)
+                      assert conflicts==[path] and {'519','520'}<=group and n in ('519','520')
+                      seen.add(n)
+                  # Only reconcile the include list. Never rewrite test bodies or production code.
+                  src=sp.check_output(['git','show',tree+':'+path],text=True)
+                  header,body=split(src)
+                  if {'519','520'}<=group or {'519',key}<=group:
+                      source519=sp.check_output(['git','show',revisions['519']+':'+path],text=True)
+                      pre=source519.split('namespace cif = gemmi::cif;')[0]
+                      if '520' in group:
+                          pre=pre.replace('#include <gemmi/json.hpp>', '#include <gemmi/cif.hpp>\n#include <gemmi/json.hpp>')
+                      final=pre+body
+                      clean,_=split(final)
+                      assert len(set(clean))==len(clean) and set(clean)==set(header)
+                      if src!=final:
+                          git('read-tree',tree)
+                          Path(path).write_text(final)
+                          git('add','--',path)
+                          tree=git('write-tree')
+                  if group in results:
+                      assert tree==results[group],(order,group,git('diff','--stat',results[group],tree))
+                  results[group]=tree
+                  current=git('commit-tree',tree,'-p',current,'-p',rev,'-m','Check '+' '.join(order[:i+1]))
+              return current
+          for order in itertools.permutations(revisions):
+              current=combine(order)
+          pre=results[frozenset(('487','519','520'))]
+          post=results[frozenset(revisions)]
+          assert len(results)==15 and seen=={'519','520'}
+          assert git('diff','--name-only',pre,post).splitlines()==['src/mmcif.cpp',path]
+          def changes(a,b):
+              return [s for s in git('diff','-U0',a,b).splitlines() if s.startswith(('+','-')) and not s.startswith(('+++','---')) and s!='+#include <gemmi/mmcif.hpp>']
+          assert changes(base,revisions[key])==changes(pre,post)
+          git('diff','--check',pre,post)
+          git('restore','--source='+current,'--staged','--worktree','--','.')
+          git('switch','--detach',current)
+          assert not git('status','--porcelain')
+          print('MATCH 24 orders, all 15 subsets identical after include reconciliation, candidate edits preserved',pre,post)
+          PY
+      - name: Compile the combined C++ reader and tests
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_CXX_STANDARD=14 -DBUILD_SHARED_LIBS=OFF -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target cpptest --parallel 4
+          git diff --exit-code HEAD -- src include tests
+      - name: Run the combined C++ tests and check the four test names
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+          exe=$(find build -type f -name cpptest -executable | head -1)
+          "$exe" --list-test-cases > cases.txt
+          grep -F 'mmCIF residue fields changing between consecutive atoms' cases.txt
+          grep -F 'atom-site round-trip precision' cases.txt
+          grep -F 'syntax check at loop boundaries' cases.txt
+          grep -F 'SEQADV alignment IDs after deduplicate_entities' cases.txt
+  bounds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aa4f44eb140f5c9561988c4ae853066407e63e30
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the tested implementation with the benchmark revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = aa4f44eb140f5c9561988c4ae853066407e63e30
+          test "$(git rev-parse HEAD^)" = e62278ab3d06c44d461e5c2623564c3ab1fabebf
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          test "$(git diff --name-only 1d691fd491f89e07d8a04716facfabbc0358e638 HEAD)" = tests/cif.cpp
+          echo 'MATCH production code against 1d691fd'
+          g++ --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_COMPILER=g++ -DBUILD_SHARED_LIBS=OFF
+      - name: Test both readers and check which mistakes the extra rows detect
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp
+          case='mmCIF residue fields changing between consecutive atoms'
+          source='src/mmcif.cpp'
+          tests='tests/cif.cpp'
+          def read(rev,name):
+              return sp.check_output(['git','show',rev+':'+name],text=True)
+          master=read('HEAD^^',source)
+          proposed=read('HEAD',source)
+          original_test=read('HEAD^',tests)
+          extra_rows=read('HEAD',tests)
+          def run(label,impl,test,expected):
+              for name,body in ((source,impl),(tests,test)):
+                  if Path(name).read_text()!=body:
+                      Path(name).write_text(body)
+              sp.run(['cmake','--build','build','--target','cpptest','--parallel','4'],check=True)
+              exe,=[p for p in Path('build').rglob('cpptest') if p.is_file()]
+              selected=sp.run([str(exe),'--test-case='+case,'--no-colors=true'],text=True,stdout=sp.PIPE,stderr=sp.STDOUT)
+              print('CHECK',label,'exit',selected.returncode)
+              print(selected.stdout)
+              assert 'test cases:' in selected.stdout
+              if expected:
+                  assert selected.returncode==0 and 'SUCCESS' in selected.stdout
+              else:
+                  assert selected.returncode==1 and 'FAILURE' in selected.stdout and 'residues.size()' in selected.stdout
+              if impl in (master,proposed):
+                  sp.run(['ctest','--test-dir','build','-R','^cpptest$','--no-tests=error','--output-on-failure','-V'],check=True)
+          run('upstream with extended test',master,extra_rows,True)
+          start='max_seq_num = resi ? std::max(max_seq_num, num) : num;'
+          assert proposed.count(start)==1
+          stale=proposed.replace(start,'max_seq_num = resi ? max_seq_num : num;')
+          run('previous test with stale upper limit',stale,original_test,True)
+          run('extended test with stale upper limit',stale,extra_rows,False)
+          for a,b in [('num < min_seq_num','num <= min_seq_num'),('num > max_seq_num','num >= max_seq_num')]:
+              assert proposed.count(a)==1
+              run('extended test with '+b,proposed.replace(a,b),extra_rows,False)
+          run('proposed reader with extended test',proposed,extra_rows,True)
+          print('PASS upstream and candidate matched. Three incorrect versions rejected.')
+          PY
+          git diff --exit-code HEAD -- include src tests
