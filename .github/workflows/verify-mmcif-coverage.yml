@@ -1,0 +1,274 @@
+name: Check mmCIF atom assignments and count lookup calls with Clang coverage
+on:
+  push:
+    branches: ['verify/mmcif-id-coverage-28635a8']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28635a8e00054ac3bc302523703f22fc3eafc24f
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build both readers with the same dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 28635a8e00054ac3bc302523703f22fc3eafc24f
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          test "$(git rev-parse HEAD^)" = 64615714fa54ecd9265d5c3308e5e752b14d51b7
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          git rev-parse HEAD HEAD^ HEAD^^
+          clang++-18 --version
+          llvm-cov-18 --version
+          command -v llvm-profdata-18
+          cat > inspect.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <iostream>
+          #include <iomanip>
+          #include <sstream>
+          #include <string>
+          #include <typeinfo>
+          int main() {
+            std::string input;
+            while (std::getline(std::cin, input, '\0')) {
+              std::ostringstream out;
+              try {
+                auto doc = gemmi::cif::read_string(input);
+                auto s = gemmi::make_structure_from_block(doc.blocks.at(0));
+                out << "OK";
+                for (const auto& m : s.models) {
+                  out << " M " << m.num;
+                  for (const auto& c : m.chains) {
+                    out << " C " << std::quoted(c.name);
+                    for (const auto& r : c.residues) {
+                      out << " R " << std::quoted(r.name) << " " << *r.seqid.num << " "
+                          << int(r.seqid.icode) << " " << *r.label_seq << " "
+                          << std::quoted(r.subchain) << " " << std::quoted(r.entity_id)
+                          << " " << int(r.het_flag);
+                      for (const auto& a : r.atoms)
+                        out << " A " << a.serial << " " << std::quoted(a.name);
+                    }
+                  }
+                }
+              } catch (const std::exception& e) {
+                out << "ERR " << typeid(e).name() << " " << e.what();
+              }
+              std::cout << out.str() << '\0';
+            }
+          }
+          CPP
+          cat >> CMakeLists.txt <<'CMAKE'
+
+          add_executable(inspect_ids inspect.cpp)
+          target_link_libraries(inspect_ids PRIVATE gemmi_cpp)
+          set_property(SOURCE src/mmcif.cpp APPEND PROPERTY COMPILE_OPTIONS -fprofile-instr-generate -fcoverage-mapping)
+          target_link_options(inspect_ids PRIVATE -fprofile-instr-generate)
+          CMAKE
+          git show HEAD^^:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD^^ -- src include
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++-18 -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=14 -DCMAKE_CXX_FLAGS_DEBUG="-g0 -O0 -D_GLIBCXX_ASSERTIONS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build --target inspect_ids --parallel 3
+          cp build/inspect_ids before
+          git show HEAD:src/mmcif.cpp > src/mmcif.cpp
+          git diff --exit-code HEAD -- src include tests
+          cmake --build build --target inspect_ids --parallel 3
+          cp build/inspect_ids after
+          if cmp -s before after; then exit 1; fi
+      - name: Compare standard and legacy numbering, chain and model transitions, and diagnostic messages
+        run: |
+          python -u - <<'PY'
+          import collections, itertools, random, subprocess
+          rng = random.Random(296)
+          tables = []
+          labels = []
+          def add(label, rows, omit=(), crlf=False):
+              names = "id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id auth_seq_id auth_comp_id auth_asym_id pdbx_PDB_ins_code pdbx_PDB_model_num Cartn_x Cartn_y Cartn_z".split()
+              keep = [i for i,x in enumerate(names) if x not in omit]
+              lines = ['data_atom','loop_']+['_atom_site.'+names[i] for i in keep]
+              for n, (seq,ins,chain,comp,model,num) in enumerate(rows,1):
+                  fields = [str(n),'C','CA','.','ALA','L',num,seq,comp,chain,ins,model,'1','2','3']
+                  lines.append(' '.join(fields[i] for i in keep))
+              labels.append(label)
+              tables.append(('\r\n' if crlf else '\n').join(lines+['']).encode())
+          row = ('10A','A','A','ALA','1','1')
+          other = ('11','?','A','GLY','1','2')
+          clash = ('10A','B','A','ALA','1','1')
+          add('control', [row,row,other,row])
+          add('control', [row,row,clash])
+          add('control', [row,other,row,clash])
+          add('control', [row,row,clash], ('pdbx_PDB_ins_code',))
+          for old, changed, code, switch in itertools.product(
+                  ['10','10A','10a','-2','0','.','?'],
+                  ['10','10A','10a','-2','0','.','?','11B','12.5','not_a_number'],
+                  ['A','a','B','?','.','AB'], range(6)):
+              chain, comp, model = [('A','ALA','1'),("'A'","'ALA'",'1'),('B','ALA','1'),
+                                    ('A','GLY','1'),('A','ALA','2'),('a','ALA','1')][switch]
+              first = (old,'?','A','ALA','1','1')
+              last = (changed,code,chain,comp,model,'2')
+              add('matrix',[first,first,last,last,other,first],crlf=switch%2)
+          for i in range(1000):
+              seqs = [('-3','?'),('1A','A'),('1','a'),('1B','?'),('1','B'),('3','.'),('9','?'),('0','?'),('10','?')]
+              rows = []
+              for j in range(12):
+                  seq, ins = rng.choice(seqs)
+                  res = (seq,ins,rng.choice(['A','A',"'A'",'B']),rng.choice(['SER','GLY']),rng.choice(['1','1','2']),str(j+1))
+                  rows.extend([res]*rng.randint(1,3))
+              rows.extend([rows[0],rows[1]])
+              omit = rng.sample(['auth_asym_id','auth_comp_id','pdbx_PDB_ins_code','auth_seq_id','pdbx_PDB_model_num'],i%6)
+              add('optional',rows,omit,i%2)
+          import re
+          extra = len(tables)
+          ident = [
+              ('10A','?','A','ALA','1','1'),
+              ('10','a',"'A'","'ALA'",'1','1'),
+              ('10','A','A','GLY','1','2'),
+              ('.','?','A','SER','1','3'),
+              ('12','?','A','GLY','1','4'),
+              ('10','.','A','ALA','1','5'),
+          ]
+          grouping = []
+          for idx, perm in enumerate(itertools.permutations(range(6))):
+              add('orders',[ident[i] for i in perm],crlf=idx%2)
+              groups = {}
+              for serial, i in enumerate(perm,1):
+                  groups.setdefault(0 if i == 1 else i,[]).append(serial)
+              grouping.append([serial for group in groups.values() for serial in group])
+          assert extra == 3524 and len(grouping)==720
+          def f(num,chain='A',model='1',code='?',label='1'):
+              return (num,code,chain,'ALA',model,label)
+          for crlf in (False, True):
+              for omit in ([], ['pdbx_PDB_ins_code']):
+                  add('parts',[f('10'),f('20'),f('1','B'),f('30'),f('10'),f('10')],omit,crlf)
+                  add('models',[f('10'),f('20'),f('10','A','2'),f('1','B','2'),f('30'),f('10')],omit,crlf)
+                  add('unknown',[f('.','?',label='.'),f('?','L',label='?'),f('0','.'),f('.','L',label='.')],omit,crlf)
+                  add('descending',[f(str(n)) for n in [10,9,8,7,6,5,4,3,2,1,10,1,6,4,2]],omit,crlf)
+          add('codes',[f('10',code=c) for c in ['A','.','B','?','a','A']])
+          add('fallback',[f('.','.',label='3'),f('3','L',label='3'),f('4','?',label='7'),f('.','L',label='3')])
+          def run(exe):
+              data = subprocess.check_output(['./'+exe], input=b'\0'.join(tables)+b'\0').split(b'\0')
+              assert len(data)==len(tables)+1 and data[-1]==b''
+              return data[:-1]
+          a,b = run('before'),run('after')
+          for i,(x,y) in enumerate(zip(a,b)):
+              assert x==y,(i,tables[i],x,y)
+              assert x.startswith((b'OK M',b'ERR ')), (i,x)
+          assert a[0].count(b' R ')==2 and a[0].index(b' A 4 ')<a[0].index(b' A 3 '),a[0]
+          assert all(b'Inconsistent insertion code in 10A' in x for x in a[1:3]),a[1:3]
+          assert a[3].count(b' R ')==1 and a[3].count(b' A ')==3,a[3]
+          print('CONTROL',a[:4])
+          print('MATCHES', len(a),collections.Counter((l,x.split()[0]) for l,x in zip(labels,a)))
+          print('DIAGNOSTICS',collections.Counter(x for x in a if x.startswith(b'ERR')).most_common(10))
+          for idx,order in enumerate(grouping,extra):
+              result = a[idx]
+              assert result.count(b' R ')==5,(idx,result)
+              assert list(map(int,re.findall(rb' A (\d+) "',result)))==order,(idx,result,order)
+          remaining = a[extra+len(grouping):]
+          assert len(remaining)==18 and all(s.startswith(b'OK M') for s in remaining)
+          assert len(a)==4262 and sum(x.startswith(b'ERR') for x in a)==1094
+          print('ORDER ORACLE',len(grouping),'all expected atom groups and serials match')
+          for i in (0,1,2,3,16,17):print('SPECIAL',labels[extra+len(grouping)+i],remaining[i])
+          PY
+      - name: Count reader calls on the same 30 files as the timing study
+        run: |
+          set -euo pipefail
+          for name in 4UJD.cif.gz 4V60.cif.gz; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          gzip -dk 4UJD.cif.gz 4V60.cif.gz
+          mkdir corpus
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1bna.cif -o corpus/1bna.cif
+          test "$(wc -c < corpus/1bna.cif)" = 91289
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1gid.cif -o corpus/1gid.cif
+          test "$(wc -c < corpus/1gid.cif)" = 337304
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1nkw.cif -o corpus/1nkw.cif
+          test "$(wc -c < corpus/1nkw.cif)" = 256003
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1qxb.cif -o corpus/1qxb.cif
+          test "$(wc -c < corpus/1qxb.cif)" = 104541
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1xnr.cif -o corpus/1xnr.cif
+          test "$(wc -c < corpus/1xnr.cif)" = 3419603
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1aki.cif -o corpus/1aki.cif
+          test "$(wc -c < corpus/1aki.cif)" = 156047
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1crr.cif -o corpus/1crr.cif
+          test "$(wc -c < corpus/1crr.cif)" = 5105706
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1dix.cif -o corpus/1dix.cif
+          test "$(wc -c < corpus/1dix.cif)" = 223336
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1f2n.cif -o corpus/1f2n.cif
+          test "$(wc -c < corpus/1f2n.cif)" = 559322
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1gya.cif -o corpus/1gya.cif
+          test "$(wc -c < corpus/1gya.cif)" = 3346978
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1igy.cif -o corpus/1igy.cif
+          test "$(wc -c < corpus/1igy.cif)" = 1347814
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1k6p.cif -o corpus/1k6p.cif
+          test "$(wc -c < corpus/1k6p.cif)" = 225655
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1l2y.cif -o corpus/1l2y.cif
+          test "$(wc -c < corpus/1l2y.cif)" = 1027604
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1ncb.cif -o corpus/1ncb.cif
+          test "$(wc -c < corpus/1ncb.cif)" = 724052
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1o1z.cif -o corpus/1o1z.cif
+          test "$(wc -c < corpus/1o1z.cif)" = 302967
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2axd.cif -o corpus/2axd.cif
+          test "$(wc -c < corpus/2axd.cif)" = 1395150
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2d0f.cif -o corpus/2d0f.cif
+          test "$(wc -c < corpus/2d0f.cif)" = 629132
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3o5r.cif -o corpus/3o5r.cif
+          test "$(wc -c < corpus/3o5r.cif)" = 336809
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3wip.cif -o corpus/3wip.cif
+          test "$(wc -c < corpus/3wip.cif)" = 1791013
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4gxy.cif -o corpus/4gxy.cif
+          test "$(wc -c < corpus/4gxy.cif)" = 450432
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4i39.cif -o corpus/4i39.cif
+          test "$(wc -c < corpus/4i39.cif)" = 246997
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4p5j.cif -o corpus/4p5j.cif
+          test "$(wc -c < corpus/4p5j.cif)" = 286203
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4zxb.cif -o corpus/4zxb.cif
+          test "$(wc -c < corpus/4zxb.cif)" = 2539573
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5eil.cif -o corpus/5eil.cif
+          test "$(wc -c < corpus/5eil.cif)" = 1080827
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5h73.cif -o corpus/5h73.cif
+          test "$(wc -c < corpus/5h73.cif)" = 393375
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5ugo.cif -o corpus/5ugo.cif
+          test "$(wc -c < corpus/5ugo.cif)" = 483455
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5zng.cif -o corpus/5zng.cif
+          test "$(wc -c < corpus/5zng.cif)" = 280105
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/7gsa.cif -o corpus/7gsa.cif
+          test "$(wc -c < corpus/7gsa.cif)" = 559053
+          python -u - llvm-profdata-18 llvm-cov-18 <<'PY'
+          import pathlib,subprocess as sp,os,sys
+          P=pathlib.Path
+          inputs=sorted(P('corpus').glob('*.cif'))+[P('4UJD.cif'),P('4V60.cif')]
+          assert len(inputs)==30
+          def run(version,paths):
+              env=dict(os.environ, LLVM_PROFILE_FILE=version+paths[0].stem+'.profraw')
+              buf=b'\0'.join(path.read_bytes() for path in paths)+b'\0'
+              result=sp.check_output(['./'+version],input=buf,env=env)
+              records=result.split(b'\0')
+              assert len(records)==len(paths)+1 and records[-1]==b'' and all(x.startswith(b'OK M') for x in records[:-1])
+              atoms=sum(x.count(b' A ') for x in records[:-1])
+              sp.run([sys.argv[1],'merge','-sparse',version+paths[0].stem+'.profraw','-o',version+paths[0].stem+'.profdata'],check=True)
+              cov=sp.check_output([sys.argv[2],'export','-format=lcov','-instr-profile='+version+paths[0].stem+'.profdata',version,'src/mmcif.cpp'],text=True)
+              section,=[t for t in cov.split('end_of_record') if '/src/mmcif.cpp' in t]
+              lines={int(a):int(b) for s in section.splitlines() if s.startswith('DA:') for a,b in [s[3:].split(',')[:2]]}
+              d, f, a = (1068,1072,1091) if version=='before' else (1080,1092,1113)
+              print('COVERAGE',version,paths[0].name,len(paths),atoms,'lines',[(n,lines.get(n)) for n in [d,f,a]+([1089] if version=='after' else [])])
+              assert atoms==lines[a] and 0<lines[d]<=atoms
+              return result,(atoms,lines[d],lines[f],lines[1089] if version=='after' else 0)
+          def check(paths,label):
+              orig,(atoms,d0,f0,s0)=run('before',paths)
+              new,(n,d1,f1,s1)=run('after',paths)
+              assert orig==new and atoms==n==d0 and f0==f1+s1 and f1<=f0 and d1<=d0
+              print('MATCH',label,'atoms,decodes,scans_before,scans_after,direct_append',n,d1,f0,f1,s1)
+              return n,d1,f0,f1,s1
+          rows=[check(inputs[:28],'biotite28'),check(inputs[28:29],'4UJD'),check(inputs[29:],'4V60')]
+          total=list(map(sum,zip(*rows)))
+          assert total[0]==730867
+          print('TOTAL',*total)
+          PY
+          git diff --exit-code HEAD -- src include tests
