@@ -1,0 +1,123 @@
+name: Measure Gemmi read_structure in fresh Python processes
+on:
+  push:
+    branches: ['verify/mmcif-process-28635a8']
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'star-explosion/gemmi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28635a8e00054ac3bc302523703f22fc3eafc24f
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check revisions and fetch three structures from pinned GitHub commits
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 28635a8e00054ac3bc302523703f22fc3eafc24f
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git rev-parse HEAD HEAD^ HEAD^^
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          g++ --version
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3o5r.cif -o 3o5r.cif
+          test "$(wc -c < 3o5r.cif)" = 336809
+          for name in 4UJD.cif.gz 4V60.cif.gz; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          gzip -dk 4UJD.cif.gz 4V60.cif.gz
+      - name: Build and install the baseline and proposed revision
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
+        run: |
+          set -euo pipefail
+          python -m pip install scikit-build-core 'nanobind>=2.4,<4' typing-extensions numpy
+          python -m pip freeze | grep -Ei '^nanobind|^scikit.build|^numpy'
+          git worktree add --detach ../source HEAD^^
+          for label in base candidate; do
+            if [ "$label" = base ]; then rev=$(git rev-parse HEAD^^); else rev=$(git rev-parse HEAD); fi
+            git -C ../source switch --detach "$rev"
+            test "$(git -C ../source rev-parse HEAD)" = "$rev"
+            git -C ../source diff --exit-code
+            echo "BUILD $label $rev"
+            python -m pip wheel --no-deps --no-build-isolation --no-cache-dir -Cbuild-dir="$PWD/compiled" -w "wheels/$label" ../source
+            python -m pip install --no-deps --no-index --target="$label" wheels/"$label"/gemmi-*.whl
+            git -C ../source diff --exit-code -- src include python tests
+          done
+          if cmp -s base/gemmi/gemmi_ext*.so candidate/gemmi/gemmi_ext*.so; then exit 1; fi
+      - name: Compare atom counts and re-exported structures outside the timed region
+        run: |
+          set -euo pipefail
+          for label in base candidate; do
+            PYTHONPATH="$PWD/$label" python - "$label" <<'PY'
+          from pathlib import Path
+          import sys, gemmi
+          label = sys.argv[1]
+          print("PACKAGE", label, gemmi.__version__, gemmi.__file__)
+          assert Path(gemmi.__file__).resolve().is_relative_to(Path(label).resolve())
+          for path in ("3o5r.cif", "4UJD.cif", "4UJD.cif.gz", "4V60.cif", "4V60.cif.gz"):
+              st = gemmi.read_structure(path)
+              count = sum(m.count_atom_sites() for m in st)
+              print("STRUCTURE", label, path, count)
+              assert count > 0
+              if path.startswith("4UJD"): assert count == 223911
+              if path.startswith("4V60"): assert count == 241956
+              st.make_mmcif_document().write_file(label + "/" + path + ".out")
+          PY
+          done
+          for path in 3o5r.cif 4UJD.cif 4UJD.cif.gz 4V60.cif 4V60.cif.gz; do
+            cmp "base/$path.out" "candidate/$path.out"
+            echo "MATCH $path $(wc -c < "base/$path.out") bytes"
+          done
+      - name: Time interpreter startup, import, read_structure and shutdown, including peak RSS
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os, sys, time
+          from pathlib import Path
+          from statistics import median
+          # Same operation as project-gemmi/mmcif-benchmark at a12f7d7, read-model/gemmi-structure.
+          script = Path("read-model.py")
+          script.write_text("import sys\nimport gemmi\nst = gemmi.read_structure(sys.argv[1])\n")
+          versions = ("base", "candidate")
+          envs = {v:dict(os.environ, PYTHONPATH=str(Path(v).resolve())) for v in versions}
+          files = ["3o5r.cif", "4UJD.cif", "4V60.cif", "4UJD.cif.gz", "4V60.cif.gz"]
+          records = {f:{v:[] for v in versions} for f in files}
+          for i in range(-1,10):
+              offset = i % len(files)
+              order = files[offset:] + files[:offset]
+              for path in order:
+                  args = [sys.executable, str(script), path]
+                  for tag in (versions if i % 2 == 0 else versions[::-1]):
+                      start = time.perf_counter_ns()
+                      pid = os.posix_spawn(sys.executable, args, envs[tag])
+                      _, status, usage = os.wait4(pid,0)
+                      elapsed = (time.perf_counter_ns() - start) / 1e6
+                      assert os.waitstatus_to_exitcode(status) == 0 and usage.ru_maxrss > 0
+                      if i >= 0:
+                          records[path][tag].append((elapsed,usage.ru_maxrss))
+          for path, samples in records.items():
+              for tag, runs in samples.items():
+                  assert len(runs)==10
+                  print('RAW',path,tag,'ms,KiB',[(round(t,4),m)for t,m in runs])
+              a,b=([t for t,m in samples[v]]for v in versions)
+              rss=[median(m for t,m in samples[v]) for v in versions]
+              print('RESULT',path,'best ms',min(a),min(b),'median ms',median(a),median(b),'paired savings %',median(100*(1-y/x)for x,y in zip(a,b)),'wins',sum(x>y for x,y in zip(a,b)),'median peak KiB',*rss)
+          PY
+          git diff --exit-code HEAD -- src include python tests
