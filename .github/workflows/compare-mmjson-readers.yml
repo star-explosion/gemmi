@@ -1,0 +1,306 @@
+name: Compare file, buffer, document and gzip readers for mmJSON
+on:
+  push:
+    branches: ['verify/mmjson-reader-paths-28635a8']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/gemmi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CXX: g++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28635a8e00054ac3bc302523703f22fc3eafc24f
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Prepare the pinned mmCIF inputs and native driver
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 28635a8e00054ac3bc302523703f22fc3eafc24f
+          test "$(git rev-parse HEAD^)" = 64615714fa54ecd9265d5c3308e5e752b14d51b7
+          test "$(git rev-parse HEAD^^)" = 90b4b65d8c098c686c6cefe2d126561f016dfded
+          git diff --check HEAD^^ HEAD^
+          git diff --check HEAD^ HEAD
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'src/mmcif.cpp\ntests/cif.cpp')"
+          for name in 4UJD.cif.gz 4V60.cif.gz; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/nglviewer/ngl/aa4d8db5f3c9640a2e8d4da500686d446c4a6b8b/data/$name" -o "$name"
+          done
+          test "$(wc -c < 4UJD.cif.gz)" = 5277895
+          test "$(wc -c < 4V60.cif.gz)" = 5586679
+          gzip -dk 4UJD.cif.gz 4V60.cif.gz
+          mkdir corpus
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1bna.cif -o corpus/1bna.cif
+          test "$(wc -c < corpus/1bna.cif)" = 91289
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1gid.cif -o corpus/1gid.cif
+          test "$(wc -c < corpus/1gid.cif)" = 337304
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1nkw.cif -o corpus/1nkw.cif
+          test "$(wc -c < corpus/1nkw.cif)" = 256003
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1qxb.cif -o corpus/1qxb.cif
+          test "$(wc -c < corpus/1qxb.cif)" = 104541
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/base_pairs/1xnr.cif -o corpus/1xnr.cif
+          test "$(wc -c < corpus/1xnr.cif)" = 3419603
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1aki.cif -o corpus/1aki.cif
+          test "$(wc -c < corpus/1aki.cif)" = 156047
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1crr.cif -o corpus/1crr.cif
+          test "$(wc -c < corpus/1crr.cif)" = 5105706
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1dix.cif -o corpus/1dix.cif
+          test "$(wc -c < corpus/1dix.cif)" = 223336
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1f2n.cif -o corpus/1f2n.cif
+          test "$(wc -c < corpus/1f2n.cif)" = 559322
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1gya.cif -o corpus/1gya.cif
+          test "$(wc -c < corpus/1gya.cif)" = 3346978
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1igy.cif -o corpus/1igy.cif
+          test "$(wc -c < corpus/1igy.cif)" = 1347814
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1k6p.cif -o corpus/1k6p.cif
+          test "$(wc -c < corpus/1k6p.cif)" = 225655
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1l2y.cif -o corpus/1l2y.cif
+          test "$(wc -c < corpus/1l2y.cif)" = 1027604
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1ncb.cif -o corpus/1ncb.cif
+          test "$(wc -c < corpus/1ncb.cif)" = 724052
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/1o1z.cif -o corpus/1o1z.cif
+          test "$(wc -c < corpus/1o1z.cif)" = 302967
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2axd.cif -o corpus/2axd.cif
+          test "$(wc -c < corpus/2axd.cif)" = 1395150
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/2d0f.cif -o corpus/2d0f.cif
+          test "$(wc -c < corpus/2d0f.cif)" = 629132
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3o5r.cif -o corpus/3o5r.cif
+          test "$(wc -c < corpus/3o5r.cif)" = 336809
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/3wip.cif -o corpus/3wip.cif
+          test "$(wc -c < corpus/3wip.cif)" = 1791013
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4gxy.cif -o corpus/4gxy.cif
+          test "$(wc -c < corpus/4gxy.cif)" = 450432
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4i39.cif -o corpus/4i39.cif
+          test "$(wc -c < corpus/4i39.cif)" = 246997
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4p5j.cif -o corpus/4p5j.cif
+          test "$(wc -c < corpus/4p5j.cif)" = 286203
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/4zxb.cif -o corpus/4zxb.cif
+          test "$(wc -c < corpus/4zxb.cif)" = 2539573
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5eil.cif -o corpus/5eil.cif
+          test "$(wc -c < corpus/5eil.cif)" = 1080827
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5h73.cif -o corpus/5h73.cif
+          test "$(wc -c < corpus/5h73.cif)" = 393375
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5ugo.cif -o corpus/5ugo.cif
+          test "$(wc -c < corpus/5ugo.cif)" = 483455
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/5zng.cif -o corpus/5zng.cif
+          test "$(wc -c < corpus/5zng.cif)" = 280105
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biotite-dev/biotite/49f43de9dacb3b01f79d7aed43a72b98f5778f5d/tests/structure/data/pdb/7gsa.cif -o corpus/7gsa.cif
+          test "$(wc -c < corpus/7gsa.cif)" = 559053
+          g++ --version
+          grep -m1 'model name' /proc/cpuinfo
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmread.hpp>
+          #include <gemmi/polyheur.hpp>
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <algorithm>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          using namespace gemmi;
+
+          #include <gemmi/mmread_gz.hpp>
+          #include <gemmi/to_json.hpp>
+          #include <fstream>
+          #include <iterator>
+          #include <stdexcept>
+          using Clock = std::chrono::steady_clock;
+          template <typename T> void bytes(const T& value) {
+            std::cout.write(reinterpret_cast<const char*>(&value), sizeof(value));
+          }
+          void snapshot(const Structure& st) {
+            size_t atoms=0, residues=0, chains=0;
+            for (const auto& m : st.models) {
+              std::cout<<"Model "<<m.num<<'\n';
+              for (const auto& c : m.chains) {
+                ++chains;
+                std::cout<<"Chain "<<std::quoted(c.name)<<'\n';
+                for (const auto& r : c.residues) {
+                  ++residues;
+                  std::cout<<"Residue "<<std::quoted(r.name)<<' '<<*r.seqid.num<<' '<<int(r.seqid.icode)
+                           <<' '<<std::quoted(r.segment)<<' '<<std::quoted(r.subchain)<<' '<<std::quoted(r.entity_id)
+                           <<' '<<*r.label_seq<<' '<<int(r.het_flag)<<' '<<int(r.entity_type)<<'\n';
+                  for (const auto& a : r.atoms) {
+                    ++atoms;
+                    std::cout<<"Atom "<<a.serial<<' '<<std::quoted(a.name)<<' '<<int(a.altloc)<<' '<<a.element.name()
+                             <<' '<<int(a.charge)<<' '<<int(a.calc_flag)<<' '<<a.tls_group_id<<' ';
+                    bytes(a.pos.x); bytes(a.pos.y); bytes(a.pos.z); bytes(a.occ); bytes(a.b_iso); bytes(a.fraction);
+                    bytes(a.aniso.u11); bytes(a.aniso.u22); bytes(a.aniso.u33);
+                    bytes(a.aniso.u12); bytes(a.aniso.u13); bytes(a.aniso.u23);
+                    std::cout<<'\n';
+                  }
+                }
+              }
+            }
+            std::cerr<<"Shape "<<st.models.size()<<" "<<chains<<" "<<residues<<" "<<atoms<<'\n';
+          }
+          int main(int argc,char** argv) {
+            if (argc<3) return 2;
+            std::string mode=argv[1], path=argv[2];
+            if (mode=="convert") {
+              auto doc=read_cif_gz(path);
+              cif::write_mmjson_to_stream(std::cout, doc);
+              return 0;
+            }
+            if (mode=="time") {
+              for (int i=2;i<argc;++i) {
+                const auto start=Clock::now();
+                Structure s=read_structure_file(argv[i]);
+                double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                if (s.models.empty() || s.models.front().chains.empty()) return 3;
+                std::cout<<argv[i]<<" "<<std::setprecision(12)<<elapsed<<'\n';
+              }
+              return 0;
+            }
+            cif::Document saved;
+            Structure st;
+            if (mode=="file") {
+              st=read_structure_file(path);
+            } else if (mode=="block") {
+              auto doc=cif::read_mmjson_file(path);
+              st=make_structure_from_block(doc.blocks.at(0));
+            } else if (mode=="memory") {
+              std::ifstream file(path,std::ios::binary);
+              std::string data((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
+              if (data.empty()) return 4;
+              st=read_structure_from_memory(&data[0],data.size(),"input",CoorFormat::Detect,&saved);
+            } else if (mode=="gzip") {
+              st=read_structure_gz(path,CoorFormat::Unknown,&saved);
+            } else return 5;
+            if (mode=="memory" || mode=="gzip") {
+              if (saved.blocks.empty()) return 6;
+              std::ofstream out(argv[3]);
+              cif::write_mmjson_to_stream(out,saved);
+              out.close();
+              if (!out) return 7;
+            }
+            if (path.find("reset-")!=std::string::npos) {
+              if (st.models.size()!=2) return 8;
+              int n=0;
+              for (const auto& model: st.models) {
+                if (model.num!=n/4+1 || model.chains.size()!=2) return 9;
+                const char* expect=model.num==1?"AB":"BA";
+                for (const auto& chain: model.chains) {
+                  if (chain.name!=std::string(1,*expect++) || chain.residues.size()!=1) return 10;
+                  const auto& r=chain.residues.front();
+                  if (r.atoms.size()!=2 || *r.seqid.num!=12 || r.name!="ALA") return 11;
+                  for (const auto& a:r.atoms) if (a.serial!=++n) return 12;
+                }
+              }
+              if (n!=8) return 13;
+            }
+            snapshot(st);
+            return 0;
+          }
+
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+      - name: Build the same release driver against each source and run its C++ tests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER="$CXX" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
+          for app in upstream candidate; do
+            if [ "$app" = upstream ]; then rev=HEAD^^; else rev=HEAD; fi
+            for f in src/mmcif.cpp tests/cif.cpp; do git show "$rev:$f" > "$f"; done
+            git diff --exit-code "$rev" -- src tests include prog
+            echo "SOURCE $app $(git rev-parse "$rev")"
+            cmake --build build --parallel 4 --target lookup cpptest
+            ctest --test-dir build -R '^cpptest$' --output-on-failure --no-tests=error -V
+            cp build/lookup "$app"
+          done
+          git diff --exit-code HEAD -- src tests include prog
+          if cmp -s upstream candidate; then exit 3; fi
+      - name: Compare atom fields, grouping and retained documents and measure paired reads
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+
+          from pathlib import Path
+          from statistics import median
+          import gzip, subprocess as sp, itertools, json, random
+          apps=['./upstream','./candidate']
+          real=[Path('4UJD.cif'),Path('4V60.cif')]+sorted(Path('corpus').glob('*.cif'))
+          assert len(real)==30
+          items=[]
+          for p in real:
+              j=p.with_suffix('.json')
+              with j.open('wb')as stream:
+                  sp.run([apps[0],'convert',str(p)],stdout=stream,check=True)
+              items.append(j)
+          native=[Path('tests/1pfe.json'),Path('3wup.json')]
+          native[1].write_bytes(gzip.decompress(Path('tests/3wup.json.gz').read_bytes()))
+          items+=native
+          for ins,author,quoted in itertools.product(range(2),repeat=3):
+              seq='12' if quoted else 12
+              labels=['A']*2+['B']*4+['A']*2
+              site=dict(id=list(range(1,9)),type_symbol=['C','N']*4,label_atom_id=['CA','N']*4,
+                        label_alt_id=['.']*8,label_comp_id=['ALA']*8,label_asym_id=labels,
+                        label_seq_id=[seq]*8,Cartn_x=list(range(8)),Cartn_y=[0]*8,Cartn_z=[0]*8,
+                        pdbx_PDB_model_num=[1]*4+[2]*4)
+              if ins: site['pdbx_PDB_ins_code']=['A']*8
+              if author:
+                  site.update(auth_asym_id=labels,auth_comp_id=['ALA']*8,auth_seq_id=[seq]*8)
+              j=Path(f'reset-{ins}-{author}-{quoted}.json')
+              j.write_text(json.dumps({'data_cases':{'atom_site':site}}))
+              items.append(j)
+          checks=kept=total=0
+          for p in items:
+              gz=Path(str(p)+'.gz')
+              if p==native[1]: gz=Path('tests/3wup.json.gz')
+              else: gz.write_bytes(gzip.compress(p.read_bytes(),compresslevel=1,mtime=0))
+              ref=reference=None
+              for mode in ['file','block','memory','gzip']:
+                  f=gz if mode=='gzip' else p
+                  for app in apps:
+                      saved=Path('doc-'+app[2:]+'-'+mode+'.json')
+                      saved=Path(str(p)+'-'+saved.name)
+                      r=sp.run([app,mode,str(f),str(saved)],capture_output=True)
+                      assert not r.returncode,(app,mode,p,r.returncode,r.stderr[:250])
+                      shape=[x for x in r.stderr.splitlines()if x.startswith(b'Shape ')]
+                      assert len(shape)==1,(p,shape)
+                      if ref is None: ref=(r.stdout,shape)
+                      assert (r.stdout,shape)==ref,(app,mode,p,shape)
+                      if mode in ('memory','gzip'):
+                          doc=saved.read_bytes()
+                          if reference is None: reference=doc
+                          assert reference==doc and len(doc)>20,(p,app,mode)
+                          kept+=1
+                      checks+=1
+              n=int(shape[0].split()[-1])
+              assert n>0 or p in native,(p,n)
+              if p in items[:30]: total+=n
+              if p.name.startswith('reset-'):assert shape==[b'Shape 2 4 4 8']
+              print('MATCH',p,shape[0].decode(),len(ref[0]),'bytes of field data')
+              del r,ref,doc,reference
+          assert (checks,kept,total)==(320,160,730867),(checks,kept,total)
+          print('VERIFIED',checks,'reads',kept,'document exports',total,'atoms from 30 converted structures, 2 native inputs, 8 resets')
+          for group,subset in [('large',items[:2]),('other',items[2:30])]:
+              samples=[[],[]]
+              rng=random.Random(104)
+              print('TIMING FILES',group,len(subset),sum(p.stat().st_size for p in subset))
+              for i in range(13):
+                  paths=[str(p)for p in subset]
+                  rng.shuffle(paths)
+                  for k in ([0,1]if i%2 else [1,0]):
+                      raw=sp.check_output([apps[k],'time',*paths],text=True)
+                      rows=[r.split()for r in raw.splitlines()]
+                      assert [r[0]for r in rows]==paths
+                      if i:samples[k].append(dict((name,float(value))for name,value in rows))
+              for k in range(2):
+                  print('RAW',group,apps[k],[[round(row[str(f)],6)for f in subset] for row in samples[k]])
+              def report(name,files):
+                  a,b=[[sum(row[str(p)]for p in files)for row in source]for source in samples]
+                  print('TIMING',name,'medians_ms',round(median(a),4),round(median(b),4),
+                        'paired_pct',round(median((x-y)*100/x for x,y in zip(a,b)),3),
+                        'wins',sum(y<x for x,y in zip(a,b)),'of 12')
+              report(group,subset)
+              if group=='large':
+                  for p in subset:report(p.name,[p])
+
+          PY
+          git diff --exit-code HEAD -- src tests include prog
