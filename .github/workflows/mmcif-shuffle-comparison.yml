@@ -1,0 +1,145 @@
+name: Measure residue order effects on the proposed mmCIF reader
+on:
+  push:
+    branches: ['verify/mmcif-shuffle-28635a8']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/gemmi'
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: ['g++', 'clang++']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28635a8e00054ac3bc302523703f22fc3eafc24f
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build the two readers with a shared timing harness
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          git diff --check HEAD^^ HEAD
+          test "$(git rev-parse HEAD^)" = 64615714fa54ecd9265d5c3308e5e752b14d51b7
+          grep -m1 "model name" /proc/cpuinfo
+          test "$(git rev-parse HEAD)" = "28635a8e00054ac3bc302523703f22fc3eafc24f"
+          test "$(git rev-parse HEAD^^)" = "90b4b65d8c098c686c6cefe2d126561f016dfded"
+          ${{ matrix.cxx }} --version
+          cat > lookup.cpp <<'CPP'
+          #include <gemmi/mmcif.hpp>
+          #include <gemmi/read_cif.hpp>
+          #include <chrono>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const std::string path(argv[1]), mode(argv[2]);
+            const int repeats = std::stoi(argv[3]);
+            gemmi::cif::Document doc;
+            if (mode != "file") doc = gemmi::read_cif_gz(path);
+            if (mode == "dump") {
+              gemmi::Structure st;
+              try {
+                st = gemmi::make_structure_from_block(doc.blocks.at(0));
+              } catch (const std::exception& e) {
+                std::cerr << e.what();
+                return 3;
+              }
+              std::cout << std::setprecision(17);
+              for (const auto& m : st.models) {
+                std::cout << "M " << m.num << '\n';
+                for (const auto& c : m.chains) {
+                  std::cout << "C " << c.name << '\n';
+                  for (const auto& r : c.residues) {
+                    std::cout << "R " << r.name << ' ' << r.seqid.str() << ' ' << r.subchain << ' '
+                              << r.entity_id << ' ' << *r.label_seq << ' ' << int(r.het_flag)
+                              << (r.seqid.icode == ' ' ? " none" : " ins") << '\n';
+                    for (const auto& a : r.atoms)
+                      std::cout << "A " << a.serial << ' ' << a.name << ' ' << int(a.altloc) << ' '
+                                << a.pos.x << ' ' << a.pos.y << ' ' << a.pos.z << ' ' << a.occ << ' ' << a.b_iso << ' '
+                                << a.element.name() << ' ' << int(a.charge) << ' ' << a.fraction << ' '
+                                << int(a.calc_flag) << ' ' << a.tls_group_id << ' '
+                                << a.aniso.u11 << ' ' << a.aniso.u22 << ' ' << a.aniso.u33 << ' '
+                                << a.aniso.u12 << ' ' << a.aniso.u13 << ' ' << a.aniso.u23 << '\n';
+                  }
+                }
+              }
+              return 0;
+            }
+            size_t count = 0;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) {
+              auto st = mode == "build" ? gemmi::make_structure_from_block(doc.blocks.at(0))
+                                         : gemmi::make_structure(gemmi::read_cif_gz(path));
+              count += st.models.at(0).chains.at(0).residues.size();
+            }
+            auto end = std::chrono::steady_clock::now();
+            std::cout << std::chrono::duration<double,std::milli>(end - start).count() / repeats << '\n';
+            return count == 0;
+          }
+          CPP
+          printf '\nadd_executable(lookup lookup.cpp)\ntarget_link_libraries(lookup PRIVATE gemmi_cpp)\n' >> CMakeLists.txt
+          git restore --source=HEAD^^ -- src/mmcif.cpp
+          git diff --exit-code HEAD^^ -- src include
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14 -DEXTRA_WARNINGS=ON
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup before
+          git restore --source=HEAD -- src/mmcif.cpp
+          git diff --exit-code HEAD -- src include tests
+          cmake --build build --target lookup --parallel 4
+          cp build/lookup after
+          if cmp -s before after; then exit 1; fi
+      - name: Check grouping and measure sorted and shuffled rows
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import random, statistics, subprocess, json, collections
+          median=statistics.median
+          tags='id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_seq_id auth_seq_id auth_comp_id auth_asym_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num'
+          header='data_example\nloop_\n'+''.join('_atom_site.'+t+'\n' for t in tags.split())
+          for atoms in [1,8]:
+              for order in ['ascending','descending','residues','atoms']:
+                  if order=='atoms' and atoms==1:continue
+                  times={mode:[[],[]] for mode in ['build','file']}
+                  for k in range(-2,12):
+                      rng=random.Random(10299+k)
+                      ids=list(range(500))
+                      if order=='descending':ids.reverse()
+                      if order=='residues':rng.shuffle(ids)
+                      records=[(seq,atom) for seq in ids for atom in range(atoms)]
+                      if order=='atoms':rng.shuffle(records)
+                      want=collections.defaultdict(list)
+                      rows=[]
+                      for i,(seq,atom)in enumerate(records,1):
+                          want[seq].append(i)
+                          rows.append(f'{i} C C{atom} . GLY X {seq+1} {seq} GLY X ? {i} 2 3 1\n')
+                      p=Path('example.cif')
+                      p.write_text(header+''.join(rows))
+                      bins=['./before','./after']
+                      dumps=[subprocess.check_output([exe,str(p),'dump','1'])for exe in bins]
+                      assert dumps[0]==dumps[1]
+                      got={}
+                      for line in dumps[0].decode().splitlines():
+                          col=line.split()
+                          if col[0]=='R':
+                              current=int(col[2])
+                              assert current not in got
+                              got[current]=[]
+                          if col[0]=='A':got[current].append(int(col[1]))
+                      assert list(got.items())==list(want.items()) and len(got)==500
+                      for mode in times:
+                          for j in ([0,1] if k%2==0 else [1,0]):
+                              t=float(subprocess.check_output([bins[j],str(p),mode,str(30 if atoms==1 else 5)]))
+                              if k>=0:times[mode][j].append(t)
+                  for mode,(a,b) in times.items():
+                      pct=[100*(1-y/x)for x,y in zip(a,b)]
+                      print('RAW',atoms,order,mode,json.dumps([a,b]))
+                      print('RESULT',atoms,order,mode,round(median(a),5),round(median(b),5),round(median(pct),3),sum(y<x for x,y in zip(a,b)))
+          print('MATCH 98 paired dumps and independent group ordering checks')
+          PY
